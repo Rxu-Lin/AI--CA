@@ -33,14 +33,18 @@ function harness(responses = [submitted, completed], byteSizes = {}) {
     'postJson', 'getJson', 'parseJsonLikeResponse', 'httpFailureMessage', 'knownErrorText', 'stringValue', 'compactJson',
     'validateReferenceImage', 'supportedReferenceMediaTypes', 'maxReferenceImageBytes',
     'parseDataUrl', 'extensionFromMediaType', 'dataUrlFromImage',
+    'uploadApiMartReferenceVideo', 'apiMartUploadVideoEndpoint', 'validateReferenceVideo',
+    'supportedReferenceVideoMediaTypes', 'shouldInlineGrsAiReference', 'isJsonRecord',
   ], {
+    FormData, Blob,
     randomUUID: () => `operation-${++sequence}`,
     setTimeout: (callback, delay) => { waits.push(delay); callback() },
     fetchUpstream: async (endpoint, options) => {
-      calls.push({ endpoint, method: options.method, headers: plain(options.headers), payload: options.body ? JSON.parse(options.body) : undefined })
+      const payload = typeof options.body === 'string' ? JSON.parse(options.body) : options.body
+      calls.push({ endpoint, method: options.method, headers: plain(options.headers), payload })
       const response = typeof responses === 'function' ? responses(calls.length) : responses[calls.length - 1]
       assert.ok(response, 'unexpected upstream request')
-      return new Response(JSON.stringify(response))
+      return response instanceof Response ? response : new Response(JSON.stringify(response))
     },
     formatUpstreamFetchError: error => error.message,
     loadImageBuffer: async url => {
@@ -48,7 +52,7 @@ function harness(responses = [submitted, completed], byteSizes = {}) {
       return url.startsWith('data:') ? context.parseDataUrl(url) : { mediaType: 'image/png', buffer: Buffer.alloc(byteSizes[url] ?? 8, 1) }
     },
     uploadApiMartReferenceImage: async (...args) => { uploads.push(args); return 'https://example.com/upload.png' },
-    uploadApiMartReferenceVideo: async (...args) => { uploads.push(args); return 'https://example.com/upload.mp4' },
+    loadMediaBuffer: async url => context.parseDataUrl(url),
   })
   return { context, calls, waits, downloads, uploads, run: (overrides = {}, images = [], videos = [], prompt = '镜头缓慢推进') => context.requestApiMartVideo({ ...config, ...overrides }, prompt, images, videos) }
 }
@@ -109,6 +113,72 @@ test('Muse waits for terminal success and reports failure even if a URL is prese
   const timeout = harness(index => index === 1 ? submitted : pending)
   await assert.rejects(timeout.run(), /muse-task.*避免重复提交扣费/)
   assert.equal(timeout.calls.filter(call => call.method === 'POST').length, 1)
+})
+
+test('Seedance uploads a local clip as a video file and submits its returned URL with the other references', async () => {
+  const uploaded = 'https://cdn.example/uploaded.mp4'
+  const remote = 'https://cdn.example/reference.mp4'
+  const asset = 'asset://asset_video'
+  const h = harness([{ url: uploaded }, completed])
+  await h.run({ videoModel: 'seedance-2.5' }, ['/local.png'], ['data:video/mp4;base64,Y2xpcA==', remote, asset])
+  assert.equal(h.calls.length, 2)
+  const [upload, generation] = h.calls
+  assert.equal(upload.endpoint, 'https://api.apimart.ai/v1/uploads/videos')
+  assert.equal(upload.method, 'POST')
+  assert.equal(upload.headers.Authorization, 'Bearer test-key')
+  assert.deepEqual([...upload.payload.keys()], ['file'])
+  const file = upload.payload.get('file')
+  assert.equal(file.type, 'video/mp4')
+  assert.equal(await file.text(), 'clip')
+  assert.equal(generation.endpoint, 'https://api.apimart.ai/v1/videos/generations')
+  assert.deepEqual(generation.payload.video_urls, [uploaded, remote, asset])
+  assert.deepEqual(generation.payload.image_urls, ['https://example.com/upload.png'])
+})
+
+test('video polling resumes the same task after connection timeouts and keeps its ID if polling stops', async () => {
+  const offline = () => { throw new TypeError('fetch failed', { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }) }
+  const recovered = harness(index => index === 1 ? submitted : index === 4 ? completed : offline())
+  const result = await recovered.run({ videoModel: 'seedance-2.5' })
+  assert.equal(result.data[0].url, 'https://example.com/result.mp4')
+  assert.deepEqual(recovered.calls.map(call => call.method), ['POST', 'GET', 'GET', 'GET'])
+  assert.equal(new Set(recovered.calls.slice(1).map(call => call.endpoint)).size, 1)
+
+  const disconnected = harness(index => index === 1 ? submitted : offline())
+  await assert.rejects(disconnected.run(), /muse-task 已提交，查询中断/)
+  assert.deepEqual(disconnected.calls.map(call => call.method), ['POST', 'GET', 'GET', 'GET', 'GET'])
+
+  const denied = harness([submitted, Response.json({ error: { message: 'unauthorized' } }, { status: 401 })])
+  await assert.rejects(denied.run(), error => error.statusCode === 401 && /muse-task/.test(error.message))
+  assert.deepEqual(denied.calls.map(call => call.method), ['POST', 'GET'])
+})
+
+test('running server picks up enabled, changed and disabled proxies and drains the old connections', () => {
+  let now = 1000
+  let setting
+  const closed = []
+  const context = contextFrom('../vite.config.ts', [
+    'upstreamProxyDispatcher', 'upstreamProxyUrl', 'nextProxyCheckAt', 'getUpstreamProxyDispatcher',
+  ], {
+    Date: { now: () => now },
+    configuredProxyUrl: () => setting,
+    ProxyAgent: class {
+      constructor(url) { this.url = url }
+      async close() { closed.push(this.url) }
+    },
+  })
+  assert.equal(context.getUpstreamProxyDispatcher(), undefined)
+  for (const port of [10001, 10002]) {
+    setting = `http://localhost:${port}`
+    now += 5000
+    const active = context.getUpstreamProxyDispatcher()
+    assert.equal(active.url, setting)
+    now += 5000
+    assert.equal(context.getUpstreamProxyDispatcher(), active)
+  }
+  setting = undefined
+  now += 5000
+  assert.equal(context.getUpstreamProxyDispatcher(), undefined)
+  assert.deepEqual(closed, ['http://localhost:10001', 'http://localhost:10002'])
 })
 
 test('Seedance and MiniMax retain their original upload and request protocols', async () => {

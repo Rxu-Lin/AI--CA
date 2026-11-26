@@ -6,11 +6,13 @@ type GenerationSelectProps = {
   menuLabel: string
   value: string
   options: { value: string; label: string; content?: ReactNode }[]
-  optionAction?: {
+  optionActions?: {
+    key: string
+    disabled?: boolean
     icon: ReactNode
     label: (value: string) => string
     onActivate: (value: string) => void
-  }
+  }[]
   fallbackLabel?: string
   disabled?: boolean
   onChange: (value: string) => void
@@ -18,7 +20,7 @@ type GenerationSelectProps = {
 }
 
 /** Shared dark dropdown for model, aspect ratio and output resolution. */
-export default function GenerationSelect({ label, menuLabel, value, options, optionAction, fallbackLabel, disabled, onChange, onOpen }: GenerationSelectProps) {
+export default function GenerationSelect({ label, menuLabel, value, options, optionActions = [], fallbackLabel, disabled, onChange, onOpen }: GenerationSelectProps) {
   const menuId = useId()
   const pickerRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -26,10 +28,11 @@ export default function GenerationSelect({ label, menuLabel, value, options, opt
   onOpenRef.current = onOpen
   const [open, setOpen] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
-  const [onActionColumn, setOnActionColumn] = useState(false)
+  const [activeColumn, setActiveColumn] = useState(0)
+  const hasActions = optionActions.length > 0
   const selectedIndex = options.findIndex((option) => option.value === value)
   const expanded = open && !disabled && options.length > 0
-  const activeCellId = `${menuId}-option-${activeIndex}${optionAction && onActionColumn ? '-action' : ''}`
+  const activeCellId = `${menuId}-option-${activeIndex}${activeColumn ? '-action-' + activeColumn : ''}`
   const searchRef = useRef({ text: '', time: 0 })
 
   useEffect(() => {
@@ -53,10 +56,10 @@ export default function GenerationSelect({ label, menuLabel, value, options, opt
     if (expanded) document.getElementById(activeCellId)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }, [activeCellId, expanded])
 
-  const choose = (index: number, activateAction = false) => {
+  const choose = (index: number, column = 0) => {
     const option = options[index]
-    if (!option) return
-    if (activateAction && optionAction) optionAction.onActivate(option.value)
+    if (!option || (column && optionActions[column - 1]?.disabled)) return
+    if (column) optionActions[column - 1]?.onActivate(option.value)
     else onChange(option.value)
     setOpen(false)
     triggerRef.current?.focus({ preventScroll: true })
@@ -64,10 +67,10 @@ export default function GenerationSelect({ label, menuLabel, value, options, opt
 
   const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (disabled || !options.length) return
-    if (expanded && optionAction && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+    if (expanded && hasActions && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
       event.preventDefault()
       event.stopPropagation()
-      setOnActionColumn(event.key === 'ArrowRight')
+      setActiveColumn(column => Math.max(0, Math.min(optionActions.length, column + (event.key === 'ArrowRight' ? 1 : -1))))
     } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
       event.preventDefault()
       event.stopPropagation()
@@ -75,7 +78,7 @@ export default function GenerationSelect({ label, menuLabel, value, options, opt
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1
         : expanded ? (current + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length : current
       setActiveIndex(next)
-      if (!expanded) setOnActionColumn(false)
+      if (!expanded) setActiveColumn(0)
       setOpen(true)
     } else if (event.key === 'Escape' && expanded) {
       event.preventDefault()
@@ -86,10 +89,10 @@ export default function GenerationSelect({ label, menuLabel, value, options, opt
     } else if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
       event.stopPropagation()
-      if (expanded) choose(activeIndex, onActionColumn)
+      if (expanded) choose(activeIndex, activeColumn)
       else {
         setActiveIndex(Math.max(0, selectedIndex))
-        setOnActionColumn(false)
+        setActiveColumn(0)
         setOpen(true)
       }
     } else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -101,7 +104,7 @@ export default function GenerationSelect({ label, menuLabel, value, options, opt
       const match = options.findIndex((option) => option.label.toLocaleLowerCase().startsWith(text))
       if (match >= 0) {
         setActiveIndex(match)
-        setOnActionColumn(false)
+        setActiveColumn(0)
         setOpen(true)
       }
     }
@@ -120,7 +123,7 @@ export default function GenerationSelect({ label, menuLabel, value, options, opt
         type="button"
         role="combobox"
         aria-label={label}
-        aria-haspopup={optionAction ? 'grid' : 'listbox'}
+        aria-haspopup={hasActions ? 'grid' : 'listbox'}
         aria-expanded={expanded}
         aria-controls={expanded ? menuId : undefined}
         aria-activedescendant={expanded ? activeCellId : undefined}
@@ -128,7 +131,7 @@ export default function GenerationSelect({ label, menuLabel, value, options, opt
         onKeyDown={handleKeyDown}
         onClick={() => {
           setActiveIndex(Math.max(0, selectedIndex))
-          setOnActionColumn(false)
+          setActiveColumn(0)
           setOpen(!expanded)
         }}
       >
@@ -136,36 +139,39 @@ export default function GenerationSelect({ label, menuLabel, value, options, opt
         <ChevronDown size={14} aria-hidden="true" />
       </button>
       {expanded && (
-        <div id={menuId} className="node-model-menu" role={optionAction ? 'grid' : 'listbox'} aria-label={menuLabel}>
+        <div id={menuId} className="node-model-menu" role={hasActions ? 'grid' : 'listbox'} aria-label={menuLabel}>
           {options.map((option, index) => {
             const optionId = `${menuId}-option-${index}`
             const selected = option.value === value
             const active = index === activeIndex
             const optionButton = <button
               key={option.value}
-              id={optionAction ? undefined : optionId}
-              className={`node-model-option ${selected ? 'selected' : ''} ${active && !onActionColumn ? 'active' : ''}`}
+              id={hasActions ? undefined : optionId}
+              className={`node-model-option ${selected ? 'selected' : ''} ${active && activeColumn === 0 ? 'active' : ''}`}
               type="button"
-              role={optionAction ? undefined : 'option'}
-              aria-selected={optionAction ? undefined : selected}
+              role={hasActions ? undefined : 'option'}
+              aria-selected={hasActions ? undefined : selected}
               tabIndex={-1}
               onPointerDown={(event) => event.preventDefault()}
               onClick={() => choose(index)}
             >
               {option.content ?? option.label}
             </button>
-            if (!optionAction) return optionButton
-            const actionLabel = optionAction.label(option.value)
+            if (!hasActions) return optionButton
             return (
               <div className="node-option-row" key={option.value} role="row" aria-selected={selected}>
                 <div role="gridcell" id={optionId}>{optionButton}</div>
-                <div role="gridcell" id={`${optionId}-action`}>
-                  <button type="button" className={`node-option-action${active && onActionColumn ? ' active' : ''}`}
-                    aria-label={actionLabel} title={actionLabel} tabIndex={-1}
-                    onPointerDown={event => event.preventDefault()} onClick={() => choose(index, true)}>
-                    {optionAction.icon}
-                  </button>
-                </div>
+                {optionActions.map((action, i) => {
+                  const column = i + 1
+                  const label = action.label(option.value)
+                  return <div key={action.key} role="gridcell" id={`${optionId}-action-${column}`}>
+                    <button type="button" className={`node-option-action${active && activeColumn === column ? ' active' : ''}`}
+                      aria-label={label} title={label} disabled={action.disabled} tabIndex={-1}
+                      onPointerDown={event => event.preventDefault()} onClick={() => choose(index, column)}>
+                      {action.icon}
+                    </button>
+                  </div>
+                })}
               </div>
             )
           })}

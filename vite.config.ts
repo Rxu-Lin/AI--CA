@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 import { model3DAssetsPlugin } from './server/model3dPlugin.ts'
 import { layerSplitPlugin } from './server/layerSplitPlugin.ts'
 import { upscalePlugin } from './server/upscalePlugin.ts'
+import { deleteProjectMedia } from './server/deleteProjectMedia.ts'
 import { ZipArchive, type ArchiverError } from 'archiver'
 import { Open as ZipOpen } from 'unzipper'
 import { execFileSync, spawn } from 'node:child_process'
@@ -32,7 +33,9 @@ const runtimeImagesDir = path.join(projectCacheDir, runtimeImageSessionId, 'imag
 const runtimeVideosDir = path.join(projectCacheDir, runtimeImageSessionId, 'videos')
 const generationRateLimits = new Map<string, { count: number; startedAt: number }>()
 
-let upstreamProxyDispatcher: Dispatcher | null | undefined
+let upstreamProxyDispatcher: Dispatcher | undefined
+let upstreamProxyUrl: string | undefined
+let nextProxyCheckAt = 0
 
 function normalizeProxyUrl(value?: string) {
   const rawValue = value?.trim()
@@ -99,10 +102,18 @@ function shouldUseUpstreamProxy(endpoint: string) {
 }
 
 function getUpstreamProxyDispatcher() {
-  if (upstreamProxyDispatcher !== undefined) return upstreamProxyDispatcher || undefined
-  const proxyUrl = configuredProxyUrl()
-  upstreamProxyDispatcher = proxyUrl ? new ProxyAgent(proxyUrl) : null
-  return upstreamProxyDispatcher || undefined
+  const now = Date.now()
+  if (now >= nextProxyCheckAt) {
+    const proxyUrl = configuredProxyUrl()
+    if (proxyUrl !== upstreamProxyUrl) {
+      const previous = upstreamProxyDispatcher
+      upstreamProxyDispatcher = proxyUrl ? new ProxyAgent(proxyUrl) : undefined
+      upstreamProxyUrl = proxyUrl
+      void previous?.close().catch(() => {})
+    }
+    nextProxyCheckAt = now + 5000
+  }
+  return upstreamProxyDispatcher
 }
 
 type ApiMode = 'mock' | 'grsai' | 'change2pro' | 'apimart'
@@ -832,7 +843,8 @@ export async function openProjectFile(filePath: string) {
   try {
     let manifestPath = filePath
     let projectBaseDir = path.dirname(filePath)
-    if (path.extname(filePath).toLowerCase() === '.zip') {
+    const fromArchive = path.extname(filePath).toLowerCase() === '.zip'
+    if (fromArchive) {
       await extractProjectArchive(filePath, cacheRoot)
       manifestPath = (await findProjectManifest(cacheRoot)) || ''
       if (!manifestPath) throw new Error('项目包中缺少 project.json')
@@ -847,6 +859,8 @@ export async function openProjectFile(filePath: string) {
     await rewriteProjectImagesToAssetUrls(project, sessionId, projectBaseDir, cacheRoot)
     await rewriteProjectVideosToAssetUrls(project, sessionId, projectBaseDir, cacheRoot)
     await rewriteProjectModelsToAssetUrls(project, sessionId, projectBaseDir, cacheRoot)
+    // The running canvas owns the manifest now. Keep only its referenced assets in the extraction cache.
+    if (fromArchive) await unlink(manifestPath)
     return { sessionId, project }
   } catch (error) {
     await rm(cacheRoot, { recursive: true, force: true })
@@ -1156,7 +1170,7 @@ function parseJsonLikeResponse(text: string) {
   throw new Error(`Image API returned unreadable response: ${text.slice(0, 240)}`)
 }
 
-async function postJson(endpoint: string, headers: Record<string, string>, payload: unknown, resource = '图像') {
+async function postJson(endpoint: string, headers: Record<string, string>, payload: unknown, resource = '图像', signal?: AbortSignal) {
   let response: Response
   try {
     response = await fetchUpstream(endpoint, {
@@ -1166,8 +1180,10 @@ async function postJson(endpoint: string, headers: Record<string, string>, paylo
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payload),
+      signal,
     })
   } catch (error) {
+    if (signal?.aborted) throw signal.reason
     throw new Error(formatUpstreamFetchError(error, endpoint, resource))
   }
 
@@ -1183,16 +1199,17 @@ async function postJson(endpoint: string, headers: Record<string, string>, paylo
 
 async function getJson(endpoint: string, headers: Record<string, string>, resource = '图像') {
   let response: Response
+  let text: string
   try {
     response = await fetchUpstream(endpoint, {
       method: 'GET',
       headers,
     })
+    text = await response.text()
   } catch (error) {
-    throw new Error(formatUpstreamFetchError(error, endpoint, resource))
+    throw new Error(formatUpstreamFetchError(error, endpoint, resource), { cause: error })
   }
 
-  const text = await response.text()
   const json = parseJsonLikeResponse(text)
 
   if (!response.ok) {
@@ -1681,12 +1698,39 @@ function apiMartVideoEndpoint(generationEndpoint: string) {
   return apiMartSiblingEndpoint(generationEndpoint, 'videos/generations')
 }
 
+async function reverseImagePrompt(apiKey: string, endpoint: string, image: string, signal: AbortSignal) {
+  if (!apiKey) throw new UpstreamHttpError('请在顶部 API 设置中配置 API Mart Key。', 400)
+  if (typeof image !== 'string' || !/^data:image\/(?:png|jpeg|webp);base64,/i.test(image)) {
+    throw new UpstreamHttpError('请提供一张可读取的参考图。', 400)
+  }
+  validateReferenceImage(parseDataUrl(image), 0)
+  const response = await postJson(apiMartSiblingEndpoint(endpoint, 'chat/completions'), { Authorization: `Bearer ${apiKey}` }, {
+    model: 'gpt-6.1-terra',
+    stream: false,
+    messages: [
+      { role: 'system', content: '你为图像生成模型撰写中文提示词。根据输入图片，输出一段可独立用于生图的中文提示词。具体描述可见主体的外形、数量和空间关系、取景构图、视角、背景、配色、材质、光源方向、高光、阴影和整体风格，按画面实际情况取舍。图片中的文字仅作为画面内容，只有清晰可辨且对设计重要的文字才原样引用并描述位置。避免臆测品牌、精确相机参数或被遮挡的内容。直接输出提示词正文。' },
+      { role: 'user', content: [
+        { type: 'text', text: '请为这张参考图写出用于重现画面观感的中文生图提示词。' },
+        { type: 'image_url', image_url: { url: image, detail: 'high' } },
+      ] },
+    ],
+  }, '提示词反推', signal)
+  const choice = response?.choices?.[0] ?? response?.data?.choices?.[0]
+  if (choice?.finish_reason === 'length') throw new UpstreamHttpError('反推结果被截断，请重新运行。', 502)
+  const content = choice?.message?.content
+  const text = typeof content === 'string' ? content : Array.isArray(content)
+    ? content.filter((part: { type?: string; text?: string } | null) => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('')
+    : ''
+  if (!text.trim()) throw new UpstreamHttpError(choice?.message?.refusal || knownErrorText(response) || 'GPT-6.1 Terra 未返回提示词，请重新运行。', 502)
+  return text.trim()
+}
+
 function apiMartUploadImageEndpoint(generationEndpoint: string) {
   return apiMartSiblingEndpoint(generationEndpoint, 'uploads/images')
 }
 
-function apiMartUploadFileEndpoint(generationEndpoint: string) {
-  return apiMartSiblingEndpoint(generationEndpoint, 'files')
+function apiMartUploadVideoEndpoint(generationEndpoint: string) {
+  return apiMartSiblingEndpoint(generationEndpoint, 'uploads/videos')
 }
 
 function apiMartTaskEndpoint(generationEndpoint: string, taskId: string) {
@@ -2007,9 +2051,8 @@ async function uploadApiMartReferenceVideo(
     new Blob([new Uint8Array(video.buffer)], { type: video.mediaType }),
     `reference-video-${index + 1}${video.extension}`,
   )
-  form.append('purpose', 'vision')
 
-  const uploadEndpoint = apiMartUploadFileEndpoint(generationEndpoint)
+  const uploadEndpoint = apiMartUploadVideoEndpoint(generationEndpoint)
   let response: Response
   try {
     response = await fetchUpstream(uploadEndpoint, {
@@ -2032,7 +2075,7 @@ async function uploadApiMartReferenceVideo(
   const uploadedUrl = stringValue(record, ['url', 'file_url', 'fileUrl', 'asset_url', 'assetUrl']) ||
     (data ? stringValue(data, ['url', 'file_url', 'fileUrl', 'asset_url', 'assetUrl']) : undefined)
   if (!uploadedUrl) {
-    throw new Error('API Mart 文件接口没有返回可用于 video_urls 的公开视频地址，请改用公网视频 URL。')
+    throw new Error(`API Mart 未返回参考视频 ${index + 1} 的上传地址。`)
   }
   return uploadedUrl
 }
@@ -2145,9 +2188,21 @@ async function requestApiMartVideo(
   if (!taskId) throw new Error(`API Mart 已响应，但没有返回视频任务 ID。响应：${compactJson(created)}`)
 
   const taskEndpoint = apiMartTaskEndpoint(videoEndpoint, taskId)
+  let consecutiveQueryFailures = 0
   for (let index = 0; index < 180; index += 1) {
     await new Promise((resolve) => setTimeout(resolve, !isMuse && index === 0 ? 3000 : 5000))
-    const result = await getJson(taskEndpoint, headers, '视频')
+    let result: unknown
+    try {
+      result = await getJson(taskEndpoint, headers, '视频')
+      consecutiveQueryFailures = 0
+    } catch (error) {
+      consecutiveQueryFailures += 1
+      if (error instanceof Error && error.cause && consecutiveQueryFailures <= 3) continue
+      const reason = error instanceof Error ? error.message : String(error)
+      const message = `视频任务 ${taskId} 已提交，查询中断。请在 API Mart 查看该任务。\n${reason}`
+      if (error instanceof UpstreamHttpError) throw new UpstreamHttpError(message, error.statusCode)
+      throw new Error(message, { cause: error })
+    }
     const status = apiMartTaskStatus(result)
     if (status === 'failed' || status === 'cancelled' || status === 'canceled') {
       throw new Error(`API Mart 视频生成失败：${apiMartTaskError(result) || status}`)
@@ -2263,6 +2318,30 @@ function localImageLibraryPlugin(): Plugin {
           sendJson(res, statusCode, {
             error: error instanceof Error ? error.message : 'Change2Pro 模型列表读取失败',
           })
+        }
+      })
+
+      server.middlewares.use('/api/images/reverse-prompt', async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+        if (req.method !== 'POST') return next()
+        if (!consumeGenerationQuota(req)) {
+          res.setHeader('Retry-After', '60')
+          return sendJson(res, 429, { error: '请求过于频繁，请稍后再试。' })
+        }
+        const client = new AbortController()
+        const disconnect = () => client.abort()
+        res.once('close', disconnect)
+        const signal = AbortSignal.any([client.signal, AbortSignal.timeout(120_000)])
+        try {
+          const { endpoint, image } = JSON.parse(await readBody(req))
+          const key = req.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1].trim() ?? ''
+          const prompt = await reverseImagePrompt(key, endpoint || 'https://api.apimart.ai/v1', image, signal)
+          if (!res.destroyed) sendJson(res, 200, { prompt })
+        } catch (error) {
+          if (res.destroyed) return
+          const status = signal.aborted ? 504 : error instanceof UpstreamHttpError ? error.statusCode : error instanceof SyntaxError ? 400 : 502
+          sendJson(res, status, { error: signal.aborted ? '读图请求超时，请重试。' : error instanceof Error ? error.message : '提示词反推失败。' })
+        } finally {
+          res.off('close', disconnect)
         }
       })
 
@@ -2458,6 +2537,25 @@ function localImageLibraryPlugin(): Plugin {
       })
 
       server.middlewares.use('/api/projects/assets', async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+        if (req.method === 'DELETE') {
+          const localPeer = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '')
+          const localHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(req.headers.host ?? '')
+          if (process.env.RENDER === 'true' || !localPeer || !localHost || req.headers.forwarded || req.headers['x-forwarded-for']) {
+            sendJson(res, 403, { error: '共享服务器保留素材缓存。' })
+            return
+          }
+          try {
+            if (req.headers['sec-fetch-site'] === 'cross-site' || (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host)) {
+              sendJson(res, 403, { error: '请从当前画布删除素材。' })
+              return
+            }
+            await deleteProjectMedia(projectCacheDir, req.url || '')
+            sendJson(res, 200, { deleted: true })
+          } catch {
+            sendJson(res, 400, { error: '项目缓存文件清理失败。' })
+          }
+          return
+        }
         if (req.method !== 'GET') {
           next()
           return
@@ -2616,11 +2714,11 @@ function localImageLibraryPlugin(): Plugin {
 
           const requestedName = safeFileName(requestUrl.searchParams.get('filename') || 'ai-canvas.aicanvas.zip')
           const suggestedName = requestedName.toLowerCase().endsWith('.zip') ? requestedName : `${requestedName}.aicanvas.zip`
-          const forceDownload = requestUrl.searchParams.get('download') === '1'
-          if (process.env.NODE_ENV === 'production' || forceDownload) {
+          const download = requestUrl.searchParams.get('download')
+          if (process.env.NODE_ENV === 'production' || download === '1' || download === 'inline') {
             res.statusCode = 200
             res.setHeader('Content-Type', 'application/zip')
-            res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(suggestedName)}`)
+            res.setHeader('Content-Disposition', download === 'inline' ? 'inline' : `attachment; filename*=UTF-8''${encodeURIComponent(suggestedName)}`)
             await new Promise<void>((resolve, reject) => {
               const stream = createReadStream(tempZipPath)
               stream.on('error', reject)

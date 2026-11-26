@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowRight, Video } from 'lucide-react'
+import { ArrowRight, Trash2, Video } from 'lucide-react'
 import GenerationSelect from './GenerationSelect'
 import type { NodeResultVersions } from './resultVersions'
 
@@ -41,17 +41,18 @@ type Props = {
   disabled: boolean
   onView: (index: number) => void
   onCopy: (index: number) => void
+  onDelete?: (index: number) => void
   onUse: () => void
 }
 
-export default function ResultVersionPicker({ versions, disabled, onView, onCopy, onUse }: Props) {
+export default function ResultVersionPicker({ versions, disabled, onView, onCopy, onDelete, onUse }: Props) {
   const { items, outputIndex, viewedIndex } = versions
   const options = useMemo(() => items.map((item, index) => ({
     value: String(index),
     label: `版本 ${index + 1}/${items.length}`,
     content: <>
       {item.type === 'video'
-        ? <VideoThumbnail url={item.url} duration={item.videoDurationSeconds} />
+        ? <VideoThumbnail key={item.url} url={item.url} duration={item.videoDurationSeconds} />
         : <img className="version-thumbnail" src={item.url} alt="" loading="lazy" draggable={false} />}
       <span className="version-details">
         <strong>版本 {index + 1}</strong>
@@ -65,14 +66,43 @@ export default function ResultVersionPicker({ versions, disabled, onView, onCopy
     <div className="node-version-controls nodrag nopan nowheel" onPointerDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>
       <GenerationSelect label="查看生成版本" menuLabel="生成版本" value={String(viewedIndex)}
         options={options} disabled={disabled} onChange={value => onView(Number(value))}
-        optionAction={{
+        optionActions={[{
+          key: 'delete',
+          disabled: !onDelete,
+          icon: <Trash2 size={14} aria-hidden="true" />,
+          label: value => `删除版本 ${Number(value) + 1}`,
+          onActivate: value => onDelete?.(Number(value)),
+        }, {
+          key: 'copy',
           icon: <ArrowRight size={15} aria-hidden="true" />,
           label: value => `复制版本 ${Number(value) + 1} 到画布右侧`,
           onActivate: value => onCopy(Number(value)),
-        }} />
+        }]} />
       {viewedIndex !== outputIndex && (
         <button type="button" className="version-use" disabled={disabled} onClick={onUse} title="将这个版本用于下游节点">设为输出</button>
       )}
     </div>
   )
+}
+
+export function DeleteVersionDialog({ number, message, busy, cleanup, onConfirm, onClose }: {
+  number: number; message: string; busy: boolean; cleanup: boolean
+  onConfirm: () => void; onClose: () => void
+}) {
+  const ref = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const dialog = ref.current!
+    dialog.showModal()
+    return () => dialog.close()
+  }, [])
+
+  return <dialog ref={ref} className="delete-version-dialog" aria-labelledby="delete-version-title" aria-describedby="delete-version-message"
+    onCancel={event => { event.preventDefault(); if (!busy) onClose() }}>
+    <h3 id="delete-version-title">{cleanup ? '清理版本文件' : `删除版本 ${number}？`}</h3>
+    <p id="delete-version-message" role="status">{message}</p>
+    <div className="group-name-actions">
+      <button type="button" autoFocus disabled={busy} onClick={onClose}>{cleanup ? '关闭' : '取消'}</button>
+      <button type="button" className="primary" disabled={busy} onClick={onConfirm}>{busy ? '正在清理…' : cleanup ? '重试清理' : '删除版本'}</button>
+    </div>
+  </dialog>
 }

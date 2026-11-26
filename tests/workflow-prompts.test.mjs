@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url)
 const compile = (value) => ts.transpileModule(value, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText
 const promptModule = vm.createContext({ exports: {} })
 vm.runInContext(compile(readFileSync(new URL('../src/workflowPrompts.ts', import.meta.url), 'utf8')), promptModule)
-const { migrateLegacyPromptNodes, generationPromptText, whiteModelAnimationPrompt } = promptModule.exports
+const { migrateLegacyPromptNodes, generationPromptText } = promptModule.exports
 const mediaModule = vm.createContext({ exports: {} })
 vm.runInContext(compile(readFileSync(new URL('../src/canvasMediaClipboard.ts', import.meta.url), 'utf8')), mediaModule)
 const versionsModule = vm.createContext({ exports: {} })
@@ -161,142 +161,72 @@ test('exact-size cover centers the crop on each axis and skips resampling on an 
   assert.deepEqual([canvas.width, canvas.height], [120, 40])
 })
 
-function quickWorkflowHarness() {
-  const requests = [], fitViews = []
+test('empty-canvas starters connect one reference and use the selected model and settings', () => {
   let sequence = 0
-  const context = helpers([
-    'addQuickStartWorkflow', 'addWhiteModelAnimationQuickWorkflow', 'addImageToImageQuickWorkflow',
-    'addVideoQuickWorkflow', ...inputHelpers, 'generateVideoInNode',
-  ], {
-    ...inputDependencies, whiteModelAnimationPrompt, generationProjectRef: { current: 0 },
-    nodes: [node('existing', 'image', { prompt: '已有画布内容' })], edges: [], history: [],
-    apiConfig: { mode: 'apimart', model: 'gpt-image-2', videoModel: 'MiniMax-H3', imageSize: '2K', size: '864x1536' },
+  const context = helpers(['addCanvasStarter', 'addReferenceImageStarter', 'addVideoStarter', 'addProductRetouchStarter'], {
+    ...inputDependencies,
+    nodes: [], edges: [], productRetouchPrompt: '产品图精修',
+    apiConfig: { model: 'gpt-image-2', videoModel: 'MiniMax-H3', size: '864x1536', imageSize: '2K' },
     defaultApiConfig: { size: '1024x1024' }, defaultLightDirection: { enabled: false },
-    findApiMartVideoModel: id => id === 'seedance-2.5'
-      ? { id, label: 'Seedance 2.5', resolutions: ['480p', '720p', '1080p'], defaultResolution: '720p', minDuration: 4, maxDuration: 30, defaultDuration: 5, maxReferenceVideos: 10 }
-      : { id: 'MiniMax-H3', label: 'MiniMax H3', resolutions: ['2K'], defaultResolution: '2K', minDuration: 4, maxDuration: 15, defaultDuration: 6, maxReferenceVideos: 0 },
-    id: prefix => `${prefix}-${++sequence}`, MarkerType: { ArrowClosed: 'arrow-closed' }, workflowEdgeColor: '#fff',
+    findApiMartVideoModel: id => {
+      assert.equal(id, 'MiniMax-H3')
+      return { defaultResolution: '2K', defaultDuration: 6 }
+    },
+    id: prefix => prefix + '-' + ++sequence,
     window: { innerWidth: 1280, innerHeight: 840, setTimeout: callback => callback() },
-    flowInstance: { screenToFlowPosition: () => ({ x: 720, y: 460 }), fitView: settings => { fitViews.push(settings) } },
     setNodes: update => { context.nodes = update(context.nodes) },
     setEdges: update => { context.edges = update(context.edges) },
     setSelectedNodeId: id => { context.selectedNodeId = id },
-    setShowQuickWorkflows: value => { context.showQuickWorkflows = value },
-    setShowPromptLibrary: value => { context.showPromptLibrary = value },
-    markDirty: () => { context.dirty = true },
-    setToast: value => { context.toast = value }, setIsGenerating() {},
-    updateNodeData: (id, patch) => { context.nodes = context.nodes.map(value => value.id === id ? { ...value, data: { ...value.data, ...patch } } : value) },
-    setHistory: update => { context.history = update(context.history) },
-    requestGeneratedVideo: async (...args) => { requests.push(args); return '/white-model-animation.mp4' },
+    flowInstance: { screenToFlowPosition: () => ({ x: 720, y: 460 }), fitView() {} },
+    setToast() {}, markDirty() {}, setShowPromptLibrary() {},
   })
-  return { context, requests, fitViews }
-}
-
-test('white-model animation replaces only the quick-menu image-to-image action', () => {
-  const menu = source.slice(source.indexOf('<section id="quick-workflow-panel"'), source.indexOf('<div className="prompt-library-popover"'))
-  assert.match(menu, /onClick=\{addWhiteModelAnimationQuickWorkflow\}/)
-  assert.match(menu, /<strong>白膜动态生成<\/strong>/)
-  assert.doesNotMatch(menu, /图生图|addImageToImageQuickWorkflow/)
-  assert.match(source, /className="canvas-quick-start-button" type="button" onClick=\{addImageToImageQuickWorkflow\}/)
-})
-
-test('white-model animation creates two correctly wired references and pins Seedance 2.5', () => {
-  const { context, fitViews, requests } = quickWorkflowHarness()
-  const original = plain(context.nodes)
-  context.addWhiteModelAnimationQuickWorkflow()
-  assert.deepEqual(plain(context.nodes[0]), { ...original[0], selected: false })
-  const created = context.nodes.slice(1)
-  assert.deepEqual(plain(created.map(value => value.data.kind)), ['video-reference', 'reference', 'video'])
-  const [videoRef, imageRef, output] = created
-  assert.match(videoRef.data.title, /白膜.*纯运动/)
-  assert.match(imageRef.data.title, /静帧.*唯一视觉外观/)
-  assert.equal(imageRef.position.x, videoRef.position.x)
-  assert.ok(imageRef.position.y < videoRef.position.y, 'Image is above Video to match the target input order and avoid crossing wires')
-  assert.equal(videoRef.position.y - imageRef.position.y, 430)
-  assert.equal(output.data.model, 'seedance-2.5', 'global MiniMax selection must not change the preset model')
-  assert.equal(output.data.videoResolution, '720p')
-  assert.equal(output.data.videoDuration, 5)
-  assert.equal(output.data.prompt, whiteModelAnimationPrompt)
-  assert.deepEqual(plain(output.data.referenceRequirements), { images: 1, videos: 1 })
-  assert.equal(output.selected, true)
-  assert.equal(context.selectedNodeId, output.id)
-  assert.deepEqual(plain(context.edges.map(value => [value.source, value.target, value.targetHandle, value.sourceHandle])), [
-    [imageRef.id, output.id, 'image-1', 'output'], [videoRef.id, output.id, 'video-1', 'output'],
-  ])
-  assert.deepEqual(plain(fitViews[0].nodes.map(value => value.id)), plain(created.map(value => value.id)))
-  assert.equal(context.showQuickWorkflows, false)
-  assert.equal(context.showPromptLibrary, false)
-  assert.equal(context.dirty, true)
-  assert.equal(requests.length, 0, 'creating a workflow must never start paid generation')
-  const restored = plain({ nodes: context.nodes, edges: context.edges })
-  assert.deepEqual(restored.nodes.at(-1).data.referenceRequirements, { images: 1, videos: 1 })
-  context.addWhiteModelAnimationQuickWorkflow()
-  assert.equal(new Set(context.nodes.map(value => value.id)).size, context.nodes.length)
-  assert.equal(new Set(context.edges.map(value => value.id)).size, context.edges.length)
-})
-
-test('the complete preset preserves motion, appearance, consistency and limitation instructions', () => {
-  assert.equal(whiteModelAnimationPrompt.split('\n').length, 5)
-  for (const instruction of [
-    '以我上传的白膜视频作为**纯运动参考**，以静帧参考图作为**唯一视觉外观依据**。严格区分两类素材的作用：',
-    '**运动遵循白膜视频：**准确匹配镜头移动路径、运镜方向、速度变化、推拉摇移、旋转、镜头时序',
-    '不继承白膜视频中的物体形状、几何轮廓、比例、模型结构、表面细节、颜色、材质、灯光及背景外观',
-    '不因匹配运动而将参考图中的物体变形成白膜模型。',
-    '**画面严格遵循静帧参考图：**以参考图确定主体造型、比例、结构、场景设计',
-    '将参考图中的主体与场景按照白膜视频的运动逻辑进行动画化，而非将白膜模型重新贴图。',
-    '参考图未展示的区域，应依据其既有结构、材质与风格合理延展，不引入白膜模型的外观特征。',
-    '**全程保持时序一致性：**主体身份、形状、比例、材质与纹理稳定',
-    '避免造型漂移、物体变形、纹理游移、画面闪烁、曝光跳变、无依据的物体增减与额外运镜。',
-    '**参考图中的画面，按照白膜视频的镜头运动和物体运动节奏自然动起来。**',
-    '注：提示词能明确参考分工，但无法保证模型完全隔离白膜几何；若生成界面支持，建议将白膜设为运动参考、静帧设为外观参考。',
-  ]) assert.ok(whiteModelAnimationPrompt.includes(instruction), instruction)
-})
-
-test('white-model animation blocks missing or disconnected inputs before any generation request', async () => {
-  for (const state of ['empty', 'image-only', 'video-only', 'disconnected-image', 'disconnected-video']) {
-    const { context, requests } = quickWorkflowHarness()
-    context.addWhiteModelAnimationQuickWorkflow()
-    const [videoRef, imageRef, output] = context.nodes.slice(1)
-    if (state !== 'empty' && state !== 'video-only') imageRef.data.imageUrl = '/appearance.png'
-    if (state !== 'empty' && state !== 'image-only') videoRef.data.videoUrl = '/motion.mp4'
-    if (state.startsWith('disconnected')) context.edges = context.edges.filter(value => value.source !== (state === 'disconnected-image' ? imageRef.id : videoRef.id))
-    await context.generateVideoInNode(output.id)
-    assert.equal(requests.length, 0, state)
-    assert.match(context.nodes.find(value => value.id === output.id).data.error, /白膜参考视频和静帧参考图/)
-    assert.equal(context.history.length, 0)
-  }
-})
-
-test('white-model Run sends the stored prompt and separates image/video reference arrays', async () => {
-  const { context, requests } = quickWorkflowHarness()
-  context.addWhiteModelAnimationQuickWorkflow()
-  const [videoRef, imageRef, output] = context.nodes.slice(1)
-  videoRef.data.videoUrl = '/motion.mp4'
-  videoRef.data.videoDurationSeconds = 5
-  imageRef.data.imageUrl = '/appearance.png'
-  await context.generateVideoInNode(output.id)
-  assert.equal(requests.length, 1)
-  assert.ok(requests[0][0].startsWith(whiteModelAnimationPrompt))
-  assert.equal(requests[0][1].videoModel, 'seedance-2.5')
-  assert.deepEqual(plain(requests[0][2]), ['/appearance.png'])
-  assert.deepEqual(plain(requests[0][3]), ['/motion.mp4'])
-  assert.equal(context.nodes.find(value => value.id === output.id).data.status, 'done')
-  assert.equal(context.history[0].prompt, whiteModelAnimationPrompt)
-  assert.equal(context.history[0].model, 'seedance-2.5')
-})
-
-test('ordinary image and video quick-start workflows retain their previous defaults', () => {
-  for (const kind of ['image', 'video']) {
-    const { context } = quickWorkflowHarness()
-    context[kind === 'image' ? 'addImageToImageQuickWorkflow' : 'addVideoQuickWorkflow']()
-    const created = context.nodes.slice(1)
-    assert.deepEqual(plain(created.map(value => value.data.kind)), ['reference', kind])
-    assert.equal(created[1].data.prompt, '')
-    assert.equal(created[1].data.model, kind === 'image' ? 'gpt-image-2' : 'MiniMax-H3')
-    assert.equal(created[1].data.referenceRequirements, undefined)
+  for (const [start, kind, prompt] of [
+    ['addReferenceImageStarter', 'image', ''],
+    ['addVideoStarter', 'video', ''],
+    ['addProductRetouchStarter', 'image', context.productRetouchPrompt],
+  ]) {
+    context.nodes = []
+    context.edges = []
+    context[start]()
+    const [reference, output] = context.nodes
+    assert.deepEqual(plain(context.nodes.map(n => n.data.kind)), ['reference', kind])
+    assert.equal(output.id, context.selectedNodeId)
+    assert.equal(output.data.prompt, prompt)
+    assert.equal(output.data.size, context.apiConfig.size)
+    assert.equal(output.data.referenceRequirements, undefined)
+    assert.equal(output.data.model, kind === 'video' ? context.apiConfig.videoModel : context.apiConfig.model)
+    if (kind === 'video') {
+      assert.equal(output.data.videoResolution, '2K')
+      assert.equal(output.data.videoDuration, 6)
+    } else {
+      assert.equal(output.data.imageSize, '2K')
+      assert.equal(reference.data.lightDirection.enabled, start === 'addProductRetouchStarter')
+    }
     assert.equal(context.edges.length, 1)
-    assert.equal(context.edges[0].targetHandle, 'image-1')
+    assert.deepEqual(plain(context.edges[0]), edge(context.edges[0].id, reference.id, output.id, 'image-1'))
   }
+})
+
+test('saved video nodes still enforce their stored image and video requirements', async () => {
+  const { context, requests } = generationHarness('video', '使用已连接的参考素材')
+  context.nodes[0].data.referenceRequirements = { images: 1, videos: 1 }
+  context.nodes.push(node('photo', 'reference', { imageUrl: '/photo.png' }), node('clip', 'video-reference', { videoUrl: '/clip.mp4' }))
+  const photoEdge = edge('a', 'photo', 'output', 'image-1')
+  const clipEdge = edge('b', 'clip', 'output', 'video-1')
+
+  for (const singleEdge of [photoEdge, clipEdge]) {
+    context.edges = [singleEdge]
+    await context.generateVideoInNode('output')
+    assert.equal(requests.length, 0)
+    assert.match(context.nodes[0].data.error, /1 张参考图和 1 个参考视频/)
+  }
+
+  context.edges = [photoEdge, clipEdge]
+  await context.generateVideoInNode('output')
+  assert.equal(requests.length, 1)
+  assert.deepEqual(plain(requests[0].slice(2, 4)), [['/photo.png'], ['/clip.mp4']])
+  assert.equal(context.history[0].prompt, '使用已连接的参考素材')
+  assert.equal(context.nodes[0].data.status, 'done')
 })
 
 for (const kind of ['image', 'video']) {
@@ -435,10 +365,23 @@ test('copying versions skips occupied right-hand slots and keeps the first free 
   assert.deepEqual(plain(context.findFreeWorkflowNodePosition(preferred, size, [obstacle('above', 400, -300)], 'right')), preferred)
 })
 
+test('reference layout reserves 30% more width for 16:9 and uses the uploaded video dimensions', () => {
+  const { getWorkflowNodeSize } = helpers(['getWorkflowNodeSize', 'referenceFramePixels', 'mediaCardWidth', 'parseImageSize', 'numericNodeDimension'])
+  for (const [width, height, cardWidth] of [[1920, 1080, 405.6], [854, 480, 405.6], [1080, 1920, 312], [1024, 1024, 312]]) {
+    const image = node('ref', 'reference', { imageUrl: '/pic', size: `${width}x${height}` })
+    const video = node('clip', 'video-reference', { videoUrl: '/clip', size: '1536x864', sourceWidth: width, sourceHeight: height })
+    for (const reference of [image, video]) {
+      const layout = getWorkflowNodeSize(reference)
+      assert.equal(layout.width, cardWidth)
+      assert.equal(layout.height, Math.ceil((cardWidth - 24) * height / width) + 100)
+    }
+  }
+})
+
 test('new image results clear a widescreen source and reserve their own full width', () => {
   const { findImageResultPosition } = helpers([
     'findImageResultPosition', 'findFreeWorkflowNodePosition', 'getAbsoluteNodePosition',
-    'getWorkflowNodeSize', 'numericNodeDimension', 'generationCardWidth', 'parseImageSize',
+    'getWorkflowNodeSize', 'numericNodeDimension', 'mediaCardWidth', 'parseImageSize', 'referenceFramePixels',
   ])
   const source = node('wide', 'image', { size: '1920x1080' })
   const blocker = { ...node('ref', 'reference'), position: { x: 940, y: 20 }, measured: { width: 312, height: 300 } }
@@ -474,7 +417,7 @@ test('image and video show all generation controls in the active floating panel 
   vm.runInContext(compile(readFileSync(new URL('../src/GenerationSelect.tsx', import.meta.url), 'utf8')), selectModule)
   const model = { id: 'test', label: 'test', resolutions: ['1K'], defaultResolution: '1K', minDuration: 1, maxDuration: 10, defaultDuration: 5, maxReferenceVideos: 1 }
   const aspectRatio = { value: '1:1', label: '1:1', size: '1024x1024', cssRatio: '1 / 1' }
-  const context = helpers(['WorkflowCard', 'promptContainsMentionToken', 'activePromptMentions', 'parseImageSize', 'generationCardWidth'], {
+  const context = helpers(['WorkflowCard', 'promptContainsMentionToken', 'activePromptMentions', 'parseImageSize', 'mediaCardWidth', 'referenceFramePixels'], {
     ...React, ...icons, ImageIcon: icons.Image, mediaDataForCopy: mediaModule.exports.mediaDataForCopy,
     ...inputDependencies,
     useUpdateNodeInternals: () => () => {},

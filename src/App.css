@@ -436,11 +436,13 @@
 }
 
 .react-flow {
+  --wire-idle-color: #909090;
+  --xy-edge-stroke: var(--wire-idle-color);
+  --xy-edge-stroke-selected: #bdbdbd;
+  --xy-edge-stroke-width: 1.925;
+  --xy-connectionline-stroke: var(--xy-edge-stroke);
+  --xy-connectionline-stroke-width: var(--xy-edge-stroke-width);
   background: var(--canvas);
-}
-
-.react-flow__edges path {
-  filter: drop-shadow(0 0 6px rgba(180, 180, 180, 0.14));
 }
 
 .react-flow__controls {
@@ -644,10 +646,6 @@
     0 18px 52px rgba(0, 0, 0, 0.34),
     0 1px 0 rgba(255, 255, 255, 0.025) inset,
     0 0 0 0.5px rgba(0, 0, 0, 0.44);
-}
-
-.workflow-node.video-reference {
-  width: 312px;
 }
 
 .workflow-node.outpaint {
@@ -1348,11 +1346,6 @@
   background: #0d0d0d;
   object-fit: contain;
   animation: node-image-reveal 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
-}
-
-.reference-video-preview {
-  aspect-ratio: 16 / 9;
-  object-fit: contain;
 }
 
 .reference-video-empty {
@@ -2167,7 +2160,7 @@
 .node-version-controls .node-model-menu {
   top: auto;
   bottom: calc(100% + 5px);
-  width: 270px;
+  width: 302px;
   max-height: 234px;
   overflow-x: hidden;
   overflow-y: auto;
@@ -2179,7 +2172,7 @@
 
 .node-version-controls .node-option-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 28px;
+  grid-template-columns: minmax(0, 1fr) repeat(2, 28px);
   align-items: center;
   gap: 4px;
   padding-right: 4px;
@@ -2252,6 +2245,15 @@
 .version-details strong { font-size: 12px; }
 .version-details small { color: #b6b6b6; font-size: 10px; font-weight: 400; }
 .version-output-label { margin-left: auto; color: #d4d4d4; font-size: 10px; white-space: nowrap; }
+
+.delete-version-dialog {
+  width: min(360px, calc(100vw - 32px));
+  padding: 20px;
+  color: #ededed;
+}
+.delete-version-dialog::backdrop { background: #0009; }
+.delete-version-dialog h3 { margin: 0; font-size: 16px; }
+.delete-version-dialog p { margin: 12px 0 20px; line-height: 1.6; font-size: 13px; color: #c7c7c7; }
 
 .node-delete-button {
   display: inline-flex;
@@ -2335,12 +2337,70 @@
   font-weight: 650;
 }
 
+.workflow-wire {
+  --xy-edge-stroke: currentColor;
+  --xy-edge-stroke-selected: currentColor;
+  --xy-connectionline-stroke: currentColor;
+  color: var(--wire-idle-color);
+  transition: color var(--wire-fade) ease;
+}
+
+.workflow-wire.lit { color: #dadada; }
+
+.flow-shell .react-flow__arrowhead .arrowclosed {
+  stroke: context-stroke;
+  fill: context-stroke;
+}
+
+.wire-glow,
+.wire-surface {
+  display: none;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--wire-fade) ease, display var(--wire-fade) allow-discrete;
+  fill: none;
+  stroke: white;
+  stroke-linecap: butt;
+}
+
+.wire-glow {
+  stroke-width: 3.5;
+  stroke-opacity: 0.46;
+  filter: blur(0.3px) drop-shadow(0 0 1.4px rgb(255 255 255 / 78%));
+  animation: wire-breathe 3.2s ease-in-out infinite;
+}
+
+.wire-surface {
+  stroke-width: 1.55;
+  animation: wire-surface-flow 2.8s linear infinite;
+}
+
+.workflow-wire.lit :is(.react-flow__edge-path, .react-flow__connection-path) { stroke-opacity: 0.88; }
+.workflow-wire :is(.react-flow__edge-path, .react-flow__connection-path) { transition: stroke-opacity var(--wire-fade) ease; }
+
+.workflow-wire.lit :is(.wire-glow, .wire-surface) { display: inline; opacity: 1; }
+
+@starting-style {
+  .workflow-wire.lit { color: var(--wire-idle-color); }
+  .workflow-wire.lit :is(.wire-glow, .wire-surface) { opacity: 0; }
+}
+
+@keyframes wire-breathe {
+  0%, 100% { stroke-opacity: 0.20; }
+  50% { stroke-opacity: 0.74; }
+}
+
+@keyframes wire-surface-flow {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: var(--sheen-travel); }
+}
+
 .edge-disconnect-indicator {
   opacity: 0;
   pointer-events: none;
   cursor: pointer;
   outline: none;
-  transition: opacity 120ms ease;
+  transition: opacity 140ms ease;
 }
 
 .react-flow__edge-disconnectible:hover .edge-disconnect-indicator,
@@ -2350,32 +2410,28 @@
 }
 
 .edge-disconnect-indicator circle {
-  fill: rgba(13, 13, 13, 0.96);
-  stroke: rgba(255, 255, 255, 0.78);
-  stroke-width: 1px;
-  filter: drop-shadow(0 4px 7px rgba(0, 0, 0, 0.52));
+  fill: #191919;
+  stroke: currentColor;
+  stroke-width: 1.25;
 }
 
-.edge-disconnect-indicator:focus circle {
-  stroke: rgba(255, 255, 255, 0.96);
-  stroke-width: 1.25px;
+.edge-disconnect-indicator:focus-visible circle {
+  stroke: white;
+  stroke-width: 2;
 }
 
 .edge-disconnect-indicator path {
   fill: none;
-  stroke: rgba(255, 255, 255, 0.94);
-  stroke-width: 1.6px;
+  stroke: currentColor;
+  stroke-width: 1.8;
   stroke-linecap: round;
-  stroke-linejoin: round;
 }
 
-.edge-disconnect-indicator .edge-disconnect-x path {
-  animation: none;
-  stroke-width: 3.6px;
-  stroke-dasharray: none;
-  stroke-dashoffset: 0;
-  stroke-linecap: square;
-  stroke-linejoin: miter;
+@media (prefers-reduced-motion: reduce) {
+  .wire-glow, .wire-surface { animation: none; }
+  .workflow-wire.lit .wire-surface { display: none; }
+  .workflow-wire, .wire-glow, .wire-surface, .edge-disconnect-indicator,
+  .workflow-wire :is(.react-flow__edge-path, .react-flow__connection-path) { transition: none; }
 }
 
 .node-handle {
@@ -2448,33 +2504,17 @@
   min-height: 74px;
 }
 
-.prompt-library-popover,
-.quick-workflow-popover,
-.model3d-left-popover,
-.sketch-left-popover {
+.canvas-side-tools {
   position: absolute;
+  inset-block: 0;
   left: 18px;
   z-index: 15;
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
   gap: 9px;
-  transform: translateY(-50%);
-}
-
-.prompt-library-popover {
-  top: 50%;
-}
-
-.quick-workflow-popover {
-  top: calc(50% - 43px);
-}
-
-.model3d-left-popover {
-  top: calc(50% + 43px);
-}
-
-.sketch-left-popover {
-  top: calc(50% + 86px);
+  pointer-events: none;
 }
 
 .canvas-tool-trigger > .prompt-library-toggle {
@@ -2518,9 +2558,9 @@
 /* Reserve the full slide distance so edge hovering and adjacent panels stay stable. */
 .canvas-tool-trigger {
   display: flex;
-  flex: 0 0 118px;
   width: 118px;
   align-items: center;
+  pointer-events: auto;
 }
 
 .canvas-tool-trigger > .prompt-library-toggle {
@@ -2548,23 +2588,15 @@
 }
 
 .prompt-library-panel {
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 9px);
+  translate: 0 -50%;
+  pointer-events: auto;
   display: grid;
   width: min(560px, calc(100vw - 170px));
-  max-height: min(760px, calc(100vh - 84px));
+  max-height: min(760px, calc(100% - 32px));
   grid-template-rows: auto minmax(0, 1fr);
-  overflow: hidden;
-  border: 1px solid var(--line-strong);
-  border-radius: 12px;
-  background:
-    linear-gradient(180deg, rgba(23, 23, 23, 0.97), rgba(14, 14, 14, 0.99)),
-    #141414;
-  box-shadow: 0 24px 76px rgba(0, 0, 0, 0.46);
-  backdrop-filter: blur(16px);
-  animation: prompt-library-in 180ms ease-out;
-}
-
-.quick-workflow-panel {
-  width: min(400px, calc(100vw - 170px));
   overflow: hidden;
   border: 1px solid var(--line-strong);
   border-radius: 12px;
@@ -2616,75 +2648,6 @@
 .prompt-library-head button:hover {
   background: rgba(255, 255, 255, 0.06);
   color: #fbfbfb;
-}
-
-.quick-workflow-list {
-  padding: 10px;
-}
-
-.quick-workflow-card {
-  display: grid;
-  grid-template-columns: 36px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  border: 1px solid rgba(165, 165, 165, 0.14);
-  border-radius: 9px;
-  background: rgba(255, 255, 255, 0.035);
-  color: #ededed;
-  cursor: pointer;
-  padding: 9px 10px;
-  text-align: left;
-  transition: border-color 160ms ease, background 160ms ease, transform 160ms ease;
-}
-
-.quick-workflow-card:hover {
-  transform: translateY(-1px);
-  border-color: rgba(180, 180, 180, 0.34);
-  background: rgba(180, 180, 180, 0.075);
-}
-
-.quick-workflow-icon {
-  display: grid;
-  width: 36px;
-  height: 36px;
-  place-items: center;
-  border: 1px solid rgba(165, 165, 165, 0.14);
-  border-radius: 8px;
-  background: rgba(10, 10, 10, 0.6);
-  color: #d4d4d4;
-}
-
-.quick-workflow-copy {
-  display: grid;
-  min-width: 0;
-  gap: 3px;
-}
-
-.quick-workflow-copy strong {
-  font-size: 12px;
-}
-
-.quick-workflow-copy small {
-  overflow: hidden;
-  color: var(--muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 10px;
-}
-
-.quick-workflow-action {
-  border: 1px solid rgba(165, 165, 165, 0.16);
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.045);
-  color: #d4d4d4;
-  padding: 5px 9px;
-  font-size: 10px;
-}
-
-.quick-workflow-card:hover .quick-workflow-action {
-  border-color: rgba(180, 180, 180, 0.28);
-  color: #f7f7f7;
 }
 
 .prompt-library-grid {
@@ -3405,6 +3368,14 @@
 }
 
 @media (max-width: 820px) {
+  .image-context-actions {
+    top: auto;
+    bottom: calc(100% + 9px);
+    max-width: min(340px, calc(100vw - 32px));
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
   .canvas-app {
     grid-template-rows: auto minmax(0, 1fr);
   }

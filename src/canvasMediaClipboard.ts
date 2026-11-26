@@ -16,6 +16,7 @@ type MediaNode = {
     size?: string
     prompt?: string
     generationPrompt?: string
+    reversePrompt?: string
     videoDurationSeconds?: number
     videoDuration?: number
   }
@@ -30,6 +31,7 @@ type MediaData = {
   size?: string
   prompt?: string
   generationPrompt?: string
+  reversePrompt?: string
   videoDurationSeconds?: number
 }
 export type CanvasMediaClipboard = {
@@ -62,6 +64,7 @@ export function mediaDataForCopy(data: MediaNode['data']): MediaData | null {
     model: data.model,
     size: data.size,
     ...(prompt !== undefined ? { prompt, generationPrompt: prompt } : {}),
+    ...(image && typeof data.reversePrompt === 'string' && data.reversePrompt ? { reversePrompt: data.reversePrompt } : {}),
     ...(video && typeof duration === 'number' && Number.isFinite(duration) && duration > 0 ? { videoDurationSeconds: duration } : {}),
   }
 }
@@ -94,6 +97,7 @@ export function parseCanvasMediaClipboard(text: string): CanvasMediaClipboard | 
         sourceName: typeof item.data.sourceName === 'string' ? item.data.sourceName : undefined,
         model: typeof item.data.model === 'string' ? item.data.model : undefined,
         size: typeof item.data.size === 'string' ? item.data.size : undefined,
+        reversePrompt: typeof item.data.reversePrompt === 'string' ? item.data.reversePrompt : undefined,
         prompt: typeof item.data.prompt === 'string'
           ? item.data.prompt
           : typeof item.data.generationPrompt === 'string'

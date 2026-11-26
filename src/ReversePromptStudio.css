@@ -1,0 +1,105 @@
+.reverse-prompt-studio {
+  width: min(1050px, calc(100vw - 40px));
+  max-width: none;
+  max-height: calc(100dvh - 40px);
+  margin: auto;
+  padding: 0;
+  overflow: auto;
+  color: var(--text);
+}
+
+.reverse-prompt-studio::backdrop {
+  background: rgb(5 5 5 / 76%);
+  backdrop-filter: blur(10px);
+}
+
+.reverse-prompt-header,
+.reverse-prompt-footer,
+.reverse-prompt-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.reverse-prompt-header,
+.reverse-prompt-footer { padding: 12px 18px; }
+.reverse-prompt-header { border-bottom: 1px solid var(--line); }
+.reverse-prompt-header h2 { display: flex; align-items: center; gap: 9px; margin: 0; font-size: 17px; }
+.reverse-prompt-header button,
+.reverse-prompt-copy,
+.reverse-prompt-original,
+.reverse-prompt-notice button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: var(--glass-frame-width) solid transparent;
+  border-radius: var(--control-radius);
+  background: var(--glass-control-fill) padding-box, var(--glass-edge) border-box;
+  color: inherit;
+  padding: 7px 10px;
+  cursor: pointer;
+}
+.reverse-prompt-header button { width: 32px; height: 32px; padding: 0; }
+.reverse-prompt-studio button:disabled { opacity: .48; cursor: default; }
+.reverse-prompt-studio button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+
+.reverse-prompt-body {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+  padding: 18px;
+}
+.reverse-prompt-body figure,
+.reverse-prompt-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+}
+.reverse-prompt-image {
+  display: grid;
+  place-items: center;
+  height: clamp(210px, 52dvh, 570px);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  background: #111;
+}
+.reverse-prompt-image img { width: 100%; height: 100%; min-height: 0; object-fit: contain; }
+.reverse-prompt-body figcaption { overflow-wrap: anywhere; }
+.reverse-prompt-body figcaption,
+.reverse-prompt-label span,
+.reverse-prompt-footer > span { color: var(--muted); font-size: 12px; }
+.reverse-prompt-label label { font-size: 14px; font-weight: 650; }
+.reverse-prompt-editor textarea {
+  flex: 1;
+  width: 100%;
+  min-height: 165px;
+  resize: none;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--control-radius);
+  background: #141414;
+  padding: 14px;
+  color: inherit;
+  line-height: 1.7;
+}
+.reverse-prompt-editor textarea:focus-visible { outline: 1px solid #aaa; }
+.reverse-prompt-original { align-self: flex-start; }
+.reverse-prompt-notice,
+.reverse-prompt-error { margin: 0; font-size: 13px; line-height: 1.6; }
+.reverse-prompt-notice button { margin: 4px 0 4px 8px; }
+.reverse-prompt-error { color: #edb4ad; overflow-wrap: anywhere; }
+.reverse-prompt-footer { justify-content: flex-end; border-top: 1px solid var(--line); }
+.reverse-prompt-footer > span { margin-right: auto; }
+.reverse-prompt-copy { min-height: 36px; }
+.reverse-prompt-clipboard { position: absolute; width: 1px; height: 1px; opacity: 0; }
+
+@media (max-width: 680px) {
+  .reverse-prompt-studio { width: calc(100vw - 20px); max-height: calc(100dvh - 20px); }
+  .reverse-prompt-body { grid-template-columns: 1fr; gap: 14px; padding: 12px; }
+  .reverse-prompt-image { height: clamp(100px, 29dvh, 240px); }
+  .reverse-prompt-header, .reverse-prompt-footer { padding: 10px 12px; }
+}

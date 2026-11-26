@@ -1,6 +1,7 @@
 export type GenerationRecord = {
   id: string
   prompt: string
+  reversePrompt?: string
   model: string
   size: string
   createdAt: string
@@ -11,7 +12,7 @@ export type GenerationRecord = {
   status: '成功' | '失败'
 }
 
-export type ResultVersion = Pick<GenerationRecord, 'prompt' | 'model' | 'size' | 'createdAt' | 'videoDurationSeconds'> & {
+export type ResultVersion = Pick<GenerationRecord, 'prompt' | 'reversePrompt' | 'model' | 'size' | 'createdAt' | 'videoDurationSeconds'> & {
   type: 'image' | 'video'
   url: string
 }
@@ -38,8 +39,8 @@ function versionFromRecord(record: GenerationRecord): ResultVersion | undefined 
   const type = record.mediaType ?? (record.videoUrl ? 'video' : 'image')
   const url = type === 'video' ? record.videoUrl : record.imageUrl
   if (typeof url !== 'string' || !url) return
-  const { prompt, model, size, createdAt, videoDurationSeconds } = record
-  return { type, url, prompt, model, size, createdAt, videoDurationSeconds }
+  const { prompt, model, size, createdAt, videoDurationSeconds, reversePrompt } = record
+  return { type, url, prompt, model, size, createdAt, videoDurationSeconds, reversePrompt }
 }
 
 function recordFromNode({ id, data }: ResultNode): GenerationRecord | undefined {
@@ -89,14 +90,13 @@ export function indexResultVersions(history: GenerationRecord[]) {
 export function nodeResultVersions(node: ResultNode, groups: Map<string, ResultVersion[]>, choice?: VersionChoice): NodeResultVersions | undefined {
   const type = resultType(node.data.kind)
   if (!type) return
-  let items = groups.get(type + ':' + node.id)
-  if (!items?.length) return
+  let items = groups.get(type + ':' + node.id) ?? []
   const url = type === 'video' ? node.data.videoUrl : node.data.imageUrl
   // Editing the outpaint region clears its committed result until the next run.
   const clearedOutpaint = node.data.kind === 'outpaint' && node.data.status === 'idle' && !url
   const saved = (node.data.outputVersion ?? 0) - 1
   let outputIndex = items[saved] && (!url || items[saved].url === url) ? saved : items.length - 1
-  if (url && items[outputIndex].url !== url) {
+  if (url && items[outputIndex]?.url !== url) {
     outputIndex = items.findLastIndex(item => item.url === url)
     if (outputIndex < 0) {
       const record = recordFromNode(node)
@@ -106,8 +106,42 @@ export function nodeResultVersions(node: ResultNode, groups: Map<string, ResultV
       items = [...items, current]
     }
   }
+  if (!items.length) return
   const viewedIndex = choice?.count === items.length && items[choice.index] ? choice.index : outputIndex
   if (clearedOutpaint) outputIndex = -1
+  return { items, outputIndex, viewedIndex }
+}
+
+/** Match the picker's chronological numbering even when two runs share a URL and timestamp. */
+function versionRecordIndex(history: GenerationRecord[], nodeId: string, type: ResultVersion['type'], index: number) {
+  let ordinal = 0
+  for (let i = history.length - 1; i >= 0; i--) {
+    const record = history[i]
+    if (record?.id !== nodeId || versionFromRecord(record)?.type !== type) continue
+    if (ordinal++ === index) return i
+  }
+  return -1
+}
+
+export function withoutVersionRecord(history: GenerationRecord[], nodeId: string, type: ResultVersion['type'], index: number) {
+  const i = versionRecordIndex(history, nodeId, type, index)
+  return i < 0 ? history : history.toSpliced(i, 1)
+}
+
+export function withVersionReversePrompt(history: GenerationRecord[], node: ResultNode, index: number, imageUrl: string, text: string) {
+  const records = includeCurrentResults(history, [node])
+  const i = versionRecordIndex(records, node.id, 'image', index)
+  if (i < 0 || records[i].imageUrl !== imageUrl || (records[i].reversePrompt ?? '') === text) return history
+  return records.with(i, { ...records[i], reversePrompt: text || undefined })
+}
+
+export function versionsAfterDeletion(versions: NodeResultVersions, index: number): NodeResultVersions {
+  const items = versions.items.toSpliced(index, 1)
+  const shifted = (previous: number) => previous > index ? previous - 1 : previous
+  const outputIndex = versions.outputIndex === index ? items.length - 1 : shifted(versions.outputIndex)
+  const viewedIndex = versions.viewedIndex === index
+    ? (outputIndex >= 0 ? outputIndex : items.length - 1)
+    : shifted(versions.viewedIndex)
   return { items, outputIndex, viewedIndex }
 }
 
@@ -121,6 +155,7 @@ export function versionCopyFields(version: ResultVersion) {
   return {
     ...versionMedia(version), model: version.model, size: version.size,
     prompt: version.prompt, generationPrompt: version.prompt,
+    ...(version.reversePrompt ? { reversePrompt: version.reversePrompt } : {}),
     ...(version.type === 'video' ? { videoDuration: version.videoDurationSeconds } : {}),
   }
 }

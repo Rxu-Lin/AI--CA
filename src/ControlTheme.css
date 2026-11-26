@@ -16,7 +16,7 @@
   --glass-control-shadow: inset 0 0 1px #ffffff25, inset 0 0 7px #ffffff08;
 }
 
-.canvas-app :is(.settings-modal, .light-direction-modal, .group-name-modal, .sketch-studio,
+.canvas-app :is(.settings-modal, .light-direction-modal, .group-name-modal, .delete-version-dialog, .reverse-prompt-studio, .sketch-studio,
   .element-edit-studio, .model3d-studio, .multi-angle-studio,
   .model3d-optimize-dialog) {
   border: var(--glass-frame-width) solid transparent;
@@ -29,7 +29,7 @@
 
 .canvas-app :is(.workflow-node, .floating-prompt-control, .header-actions,
   .selection-toolbar, .image-context-actions, .canvas-context-menu, .react-flow__controls,
-  .prompt-library-panel, .quick-workflow-panel,
+  .prompt-library-panel,
   .node-model-menu, .multi-angle-model-menu, .api-mode-menu, .prompt-mention-menu) {
   border: var(--glass-frame-width) solid transparent;
   background: var(--glass-mist) padding-box, var(--glass-fill) padding-box, var(--glass-edge) border-box;
@@ -37,14 +37,13 @@
 }
 
 .canvas-app :is(.floating-prompt-control, .header-actions, .selection-toolbar,
-  .image-context-actions, .canvas-context-menu, .prompt-library-panel,
-  .quick-workflow-panel) {
+  .image-context-actions, .canvas-context-menu, .prompt-library-panel) {
   backdrop-filter: blur(22px) saturate(0);
   -webkit-backdrop-filter: blur(22px) saturate(0);
 }
 
 .canvas-app :is(.workflow-node, .floating-prompt-control) { border-radius: 20px; }
-.canvas-app :is(.prompt-library-panel, .quick-workflow-panel,
+.canvas-app :is(.prompt-library-panel,
   .node-model-menu, .multi-angle-model-menu, .api-mode-menu, .canvas-context-menu) { border-radius: 16px; }
 .canvas-app :is(.header-actions, .selection-toolbar, .image-context-actions) { border-radius: 13px; }
 .canvas-app :is(.workflow-node.selected, .floating-prompt-control:focus-within) {
@@ -88,7 +87,7 @@
 .canvas-app :is(.multi-angle-orbit-stage, .multi-angle-angle-card, .multi-angle-prompt-editor,
   .sketch-layer, .element-edit-output-info span, .element-edit-marker-list > div,
   .model3d-library, .model3d-parametric-panel, .model3d-parametric-create,
-  .quick-workflow-card, .prompt-library-card, .outpaint-editor) {
+  .prompt-library-card, .outpaint-editor) {
   border: var(--glass-frame-width) solid transparent;
   background: var(--glass-control-fill) padding-box, var(--glass-edge) border-box;
   box-shadow: var(--glass-control-shadow);
