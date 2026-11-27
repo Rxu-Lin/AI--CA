@@ -97,7 +97,8 @@ import { sketchGenerationInstruction, sketchSceneIds, type SketchDocument, type 
 import type { ElementEditOperation, ElementEditResult } from './ElementEditStudio'
 import type { MultiAngleModelOption, MultiAngleResult } from './MultiAngleStudio'
 import type { LayerSplitInput } from './LayerSplitStudio'
-import { renderLayerDocument, type LayerDocument, type LayerSplitJob, type RasterLayer } from './layerDocument'
+import { renderLayerDocument, saveLayerBlob as downloadBlob, type LayerDocument, type LayerSplitJob, type RasterLayer } from './layerDocument'
+import { readCanvasImageFile, isLocalCanvas } from './imageDownload'
 import { collectLayerSplit, layerRequest } from './layerSplitClient'
 import { mapFineDraftImages, type FineLayerDraft } from './fineLayerDocument'
 import { collectUpscale, upscaleRequest } from './upscaleClient'
@@ -323,11 +324,11 @@ type WorkflowNodeData = {
   outputConnected?: boolean
   memberCount?: number
   onDelete?: (id: string) => void
-  onDownload?: (id: string) => void
+  onDownload?: (id: string, preview?: HTMLImageElement | null) => Promise<void>
   onPreviewResult?: (media: ResultMedia) => void
   onCopyResult?: (id: string) => void
   resultCopied?: boolean
-  onRevealImage?: (id: string) => void
+  onRevealImage?: (id: string, preview?: HTMLImageElement | null) => Promise<void>
   onReplaceImage?: (id: string, file: File) => void
   onReplaceVideo?: (id: string, file: File) => void
   onGenerate?: (id: string) => void
@@ -1699,12 +1700,9 @@ async function cancelProjectPackage(sessionId: string) {
   }
 }
 
-function downloadImage(url: string, filename: string) {
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  link.target = '_blank'
-  link.click()
+async function downloadCanvasImage(imageUrl: string, baseName: string, preview?: HTMLImageElement | null) {
+  const { blob, extension } = await readCanvasImageFile(imageUrl, preview)
+  downloadBlob(blob, `${baseName}.${extension}`)
 }
 
 async function downloadMediaFile(mediaUrl: string, filename: string) {
@@ -1717,9 +1715,7 @@ async function downloadMediaFile(mediaUrl: string, filename: string) {
     const payload = (await response.json().catch(() => null)) as { error?: string } | null
     throw new Error(payload?.error || '素材下载失败')
   }
-  const downloadUrl = URL.createObjectURL(await response.blob())
-  downloadImage(downloadUrl, filename)
-  window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000)
+  downloadBlob(await response.blob(), filename)
 }
 
 function imageBaseName(projectName: string, nodeId: string, versions?: NodeResultVersions) {
@@ -1728,11 +1724,6 @@ function imageBaseName(projectName: string, nodeId: string, versions?: NodeResul
 }
 
 async function saveImageAndOpenFolder(imageUrl: string, filename: string) {
-  if (!['localhost', '127.0.0.1', '::1'].includes(window.location.hostname)) {
-    downloadImage(await imageAsDataUrl(imageUrl), `${filename}.png`)
-    return { downloaded: true, folderPath: '浏览器下载目录' }
-  }
-
   const response = await fetch('/api/images/save-and-open', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1744,7 +1735,7 @@ async function saveImageAndOpenFolder(imageUrl: string, filename: string) {
     throw new Error(payload?.error || '本地保存服务不可用')
   }
 
-  return { ...payload, downloaded: false }
+  return payload
 }
 
 function escapeSvg(value: string) {
@@ -1860,7 +1851,14 @@ async function requestGeneratedImage(prompt: string, config: ApiConfig, referenc
     throw new Error(message)
   }
 
-  return imageFromResponse(json)
+  const imageUrl = imageFromResponse(json)
+  if (isLocalCanvas() || imageUrl.startsWith('data:image/')) return imageUrl
+  // A provider URL may expire while the canvas is open. Keep the bytes with this version when available.
+  try {
+    const { blob } = await readCanvasImageFile(imageUrl)
+    return await imageFileAsDataUrl(blob)
+  } catch { /* A provider URL can still display in the browser when the server cannot read it. */ }
+  return imageUrl
 }
 
 function videoFromResponse(source: unknown) {
@@ -1992,6 +1990,8 @@ function loadCanvasImage(imageUrl: string, errorMessage = '重绘图像加载失
 }
 
 async function cacheCanvasImage(imageUrl: string) {
+  // Hosted instances can lose their working directory. These pixels are already on the canvas.
+  if (!isLocalCanvas() && imageUrl.startsWith('data:image/')) return imageUrl
   const response = await fetch('/api/images/cache', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -2569,6 +2569,8 @@ function ApiModeSelect({ value, onChange }: { value: ApiMode; onChange: (mode: A
 
 function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   const updateNodeInternals = useUpdateNodeInternals()
+  const cardRef = useRef<HTMLDivElement>(null)
+  const [downloadError, setDownloadError] = useState<{ url: string; message: string }>()
   const resultVideoRef = useRef<HTMLVideoElement>(null)
   const replaceImageInputRef = useRef<HTMLInputElement>(null)
   const replaceVideoInputRef = useRef<HTMLInputElement>(null)
@@ -2603,6 +2605,16 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   const viewedVersion = versions?.items[versions.viewedIndex]
   const shownImageUrl = viewedVersion?.type === 'image' ? viewedVersion.url : data.imageUrl
   const shownVideoUrl = viewedVersion?.type === 'video' ? viewedVersion.url : data.videoUrl
+  const downloadSource = isVideo ? shownVideoUrl : shownImageUrl
+  async function saveDisplayedMedia(save: WorkflowNodeData['onDownload']) {
+    if (!save || !downloadSource) return
+    setDownloadError(undefined)
+    const preview = cardRef.current?.querySelector<HTMLImageElement>('img.node-image, img.outpaint-result')
+    try { await save(nodeId, preview) }
+    catch (error) {
+      setDownloadError({ url: downloadSource, message: error instanceof Error ? error.message : '素材下载失败。' })
+    }
+  }
   const resultUrl = isVideo ? shownVideoUrl : (isImage || isOutpaint || isRepaint) ? shownImageUrl : undefined
   const isDone = data.status === 'done'
   const isError = data.status === 'error'
@@ -2958,6 +2970,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   return (
     <div className={`workflow-node-shell ${selected ? 'selected' : ''}`}>
     <div
+      ref={cardRef}
       className={`workflow-node ${selected ? 'selected' : ''} ${data.kind}`}
       style={cardWidth ? { width: cardWidth } : undefined}
       title={mediaDataForCopy(data) ? '按住 Alt 并用鼠标左键拖动，可创建保留提示词的独立副本' : undefined}
@@ -3246,6 +3259,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
       )}
 
       {data.error && <div className="node-error">{data.error}</div>}
+      {downloadError && downloadError.url === downloadSource && <div className="node-error" role="alert">{downloadError.message}</div>}
 
       {(
         <>
@@ -3349,12 +3363,12 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
               </>
             )}
             {(isVideo ? shownVideoUrl && !isGenerating : shownImageUrl) && (
-              <button className="nodrag nopan" type="button" title={isVideo ? '下载视频' : '下载图像'} onClick={() => data.onDownload?.(nodeId)}>
+              <button className="nodrag nopan" type="button" title={isVideo ? '下载视频' : '下载图像'} onClick={() => void saveDisplayedMedia(data.onDownload)}>
                 <Download size={14} />
               </button>
             )}
             {(isImage || isOutpaint) && shownImageUrl && (
-              <button type="button" title="保存并查看所在文件夹" onClick={() => data.onRevealImage?.(nodeId)}>
+              <button type="button" title="保存并查看所在文件夹" onClick={() => void saveDisplayedMedia(data.onRevealImage)}>
                 <FolderOpen size={14} />
               </button>
             )}
@@ -3544,7 +3558,7 @@ export default function App() {
   const [change2ProModelMessage, setChange2ProModelMessage] = useState('')
   const change2ProModelRequestIdRef = useRef(0)
   const [history, setHistory] = useState<GenerationRecord[]>([])
-  const localMediaCleanup = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
+  const localMediaCleanup = isLocalCanvas()
   const deleteUnusedAsset = useResultAssetCleanup(nodes, history, mediaClipboard)
   const generationProjectRef = useRef(0)
   const [versionChoices, setVersionChoices] = useState(() => new Map<string, VersionChoice>())
@@ -4080,29 +4094,24 @@ export default function App() {
   }, [lightDirectionNodeId])
 
   const downloadNodeMedia = useCallback(
-    async (nodeId: string) => {
+    async (nodeId: string, preview?: HTMLImageElement | null) => {
       const node = nodes.find((item) => item.id === nodeId)
       if (!node) return
       const data = viewedMediaData(node)
       const versions = versionsByNode.get(nodeId)
       const fileName = imageBaseName(projectName, nodeId, versions)
-      try {
-        if (data.kind === 'video' && data.videoUrl) {
-          await downloadMediaFile(data.videoUrl, `${fileName}.mp4`)
-          setToast('视频已下载到浏览器下载目录。')
-        } else if (data.imageUrl) {
-          if (/^https?:\/\//i.test(data.imageUrl)) await downloadMediaFile(data.imageUrl, `${fileName}.png`)
-          else downloadImage(data.imageUrl, `${fileName}.png`)
-        }
-      } catch (error) {
-        setToast(error instanceof Error ? error.message : '素材下载失败')
+      if (data.kind === 'video' && data.videoUrl) {
+        await downloadMediaFile(data.videoUrl, `${fileName}.mp4`)
+        setToast('视频已下载到浏览器下载目录。')
+      } else if (data.imageUrl) {
+        await downloadCanvasImage(data.imageUrl, fileName, preview)
       }
     },
     [nodes, projectName, versionsByNode, viewedMediaData],
   )
 
   const revealNodeImage = useCallback(
-    async (nodeId: string) => {
+    async (nodeId: string, preview?: HTMLImageElement | null) => {
       const node = nodes.find((item) => item.id === nodeId)
       const imageUrl = node && viewedMediaData(node).imageUrl
       if (!imageUrl) {
@@ -4112,14 +4121,14 @@ export default function App() {
 
       const fileBaseName = imageBaseName(projectName, nodeId, versionsByNode.get(nodeId))
 
-      try {
-        const result = await saveImageAndOpenFolder(imageUrl, fileBaseName)
-        setToast(result?.downloaded ? '图像已下载到浏览器下载目录。' : `已保存并打开所在文件夹：${result?.folderPath || 'generated-images'}`)
-      } catch (error) {
-        downloadImage(imageUrl, `${fileBaseName}.png`)
-        const message = error instanceof Error ? error.message : '无法打开本地文件夹'
-        setToast(`${message}，已改为浏览器下载。可在浏览器下载列表中打开所在文件夹。`)
+      if (isLocalCanvas()) {
+        try {
+          const result = await saveImageAndOpenFolder(imageUrl, fileBaseName)
+          setToast(`已保存并打开所在文件夹：${result?.folderPath || 'generated-images'}`)
+          return
+        } catch { /* Fall back to downloading from the current node. */ }
       }
+      await downloadCanvasImage(imageUrl, fileBaseName, preview)
     },
     [nodes, projectName, versionsByNode, viewedMediaData],
   )
@@ -5088,7 +5097,7 @@ export default function App() {
         onPreviewResult: setResultPreview,
         onCopyResult: (nodeId: string) => void copyNodeResults([nodeId]),
         resultCopied: mediaClipboard?.items.some(item => item.sourceId === node.id && (item.data.videoUrl || item.data.imageUrl) === displayedUrl),
-        onRevealImage: (nodeId: string) => void revealNodeImage(nodeId),
+        onRevealImage: revealNodeImage,
         onReplaceImage: replaceReferenceImage,
         onReplaceVideo: (nodeId: string, file: File) => void replaceReferenceVideo(nodeId, file),
         onGenerate: (nodeId: string) => void generateFromNode(nodeId),
@@ -6215,9 +6224,7 @@ export default function App() {
 
       if (response.headers.get('content-type')?.includes('application/zip')) {
         if (!response.ok) throw new Error('项目包下载失败')
-        const downloadUrl = URL.createObjectURL(await response.blob())
-        downloadImage(downloadUrl, packageName)
-        window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000)
+        downloadBlob(await response.blob(), packageName)
         setDirty(false)
         setToast('项目包已下载；当前浏览器不支持直接覆盖原文件。')
         return
@@ -6258,9 +6265,7 @@ export default function App() {
       sessionClosed = true
       if (response.headers.get('content-type')?.includes('application/zip')) {
         if (!response.ok) throw new Error('项目包下载失败')
-        const downloadUrl = URL.createObjectURL(await response.blob())
-        downloadImage(downloadUrl, packageName)
-        window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000)
+        downloadBlob(await response.blob(), packageName)
         setToast('项目包已下载，图片存放在包内的 images 文件夹。')
         return
       }
