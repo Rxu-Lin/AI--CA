@@ -19,6 +19,9 @@ export default function Preview() {
     sourceImageUrl={project.nodes[0].data.imageUrl}
     sourceName="本地绘制样例 · 界面与导出验证"
     document={doc} running={false}
+    fill={{ initial: { provider: 'fal', model: 'gpt-image-2.5-flare' },
+      services: [{ value: 'fal', label: 'fal', ready: false, models: [{ id: 'gpt-image-2.5-flare', label: 'GPT Image 2.5 Flare' }] }],
+      apiMart: { endpoint: '', apiKey: '' }, ratioFor: () => '1:1' }}
     fineDraft={draft} onFineDraft={setDraft}
     onCreateFine={async next => { setDoc(next); setDraft(undefined); setSession(value => value + 1) }}
     onRun={async () => { throw new Error('此页面为本地测试样例，不提交付费任务。') }}

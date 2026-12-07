@@ -87,7 +87,7 @@
 .canvas-app :is(.multi-angle-orbit-stage, .multi-angle-angle-card, .multi-angle-prompt-editor,
   .sketch-layer, .element-edit-output-info span, .element-edit-marker-list > div,
   .model3d-library, .model3d-parametric-panel, .model3d-parametric-create,
-  .prompt-library-card, .outpaint-editor) {
+  .prompt-library-card) {
   border: var(--glass-frame-width) solid transparent;
   background: var(--glass-control-fill) padding-box, var(--glass-edge) border-box;
   box-shadow: var(--glass-control-shadow);

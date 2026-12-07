@@ -9,10 +9,12 @@ import {
   Position,
   ReactFlow,
   SelectionMode,
+  ViewportPortal,
   useEdgesState,
   useNodesState,
   useUpdateNodeInternals,
   type Connection,
+  type ConnectionLineComponentProps,
   type Edge,
   type EdgeChange,
   type EdgeTypes,
@@ -65,7 +67,8 @@ import brandLogo from './assets/brand-logo.png'
 import promptLibraryMarkdown from '../提示词.md?raw'
 import UnifiedRange from './UnifiedRange'
 import GenerationSelect from './GenerationSelect'
-import { DisconnectibleEdge, WorkflowConnectionLine } from './WorkflowEdge'
+import { DisconnectibleEdge, WorkflowConnectionLine, WirePreview } from './WorkflowEdge'
+import { settleWireDrag } from './wireTiming'
 import ResultMediaPreview, { type ResultMedia } from './ResultMediaPreview'
 import ResultVersionPicker, { DeleteVersionDialog } from './ResultVersionPicker'
 import ReversePromptStudio, { type ReversePromptTarget } from './ReversePromptStudio'
@@ -75,15 +78,6 @@ import './App.css'
 import './ControlTheme.css'
 import { generationPromptText, migrateLegacyPromptNodes } from './workflowPrompts'
 import { canvasMediaClipboardType, createCanvasMediaClipboard, createDraggedMediaNodes, createPastedMediaNodes, mediaDataForCopy, parseCanvasMediaClipboard, serializeCanvasMediaClipboard, type CanvasMediaClipboard } from './canvasMediaClipboard'
-import {
-  defaultGrsAiModel,
-  findGrsAiModel,
-  grsAiDefaultEndpoint,
-  grsAiModelGroups,
-  grsAiModelSelectionValue,
-  normalizeGrsAiEndpoint,
-  normalizeGrsAiModel,
-} from './grsaiModels'
 import {
   deleteModel3DScene,
   readModel3DScene,
@@ -96,9 +90,10 @@ import {
 import { sketchGenerationInstruction, sketchSceneIds, type SketchDocument, type SketchModelOption } from './sketchDocument'
 import type { ElementEditOperation, ElementEditResult } from './ElementEditStudio'
 import type { MultiAngleModelOption, MultiAngleResult } from './MultiAngleStudio'
+import type { LayerFillOptions } from './layerFill'
 import type { LayerSplitInput } from './LayerSplitStudio'
 import { renderLayerDocument, saveLayerBlob as downloadBlob, type LayerDocument, type LayerSplitJob, type RasterLayer } from './layerDocument'
-import { readCanvasImageFile, isLocalCanvas } from './imageDownload'
+import { imageAsDataUrl, readCanvasImageFile, isLocalCanvas } from './imageDownload'
 import { collectLayerSplit, layerRequest } from './layerSplitClient'
 import { mapFineDraftImages, type FineLayerDraft } from './fineLayerDocument'
 import { collectUpscale, upscaleRequest } from './upscaleClient'
@@ -107,6 +102,16 @@ import UpscaleStudio from './UpscaleStudio'
 import UpscaleStudioBoundary from './UpscaleStudioBoundary'
 import ApiSettingsDialog, { type ApiSettingsTab } from './ApiSettingsDialog'
 import FalSettings from './FalSettings'
+import FalServiceStatus from './FalServiceStatus'
+import { useFalConfig } from './useFalConfig'
+import { falConfigReady } from './falConfig'
+import { falImageEndpoint, falImageReferenceLimit } from './falImageModels'
+import { requestFalImage } from './falImageClient'
+import OutpaintStudio, { type OutpaintSession } from './OutpaintStudio'
+import { defaultOutpaintInsets, flareModel, geometryError, OutpaintGeometryError, outpaintPrompt, outpaintTargetSize, outpaintWorkFrame, protectedRect, restoreInsets, type OutpaintInsets, type OutpaintJob, type OutpaintProvider, type OutpaintSettings, type OutpaintSide } from './outpaint'
+import { compositeOutpaint, outpaintInputs, rasterSize } from './outpaintCanvas'
+import { collectOutpaint, FinishedOutpaintError, submitOutpaint } from './outpaintClient'
+import { keepOutpaint, forgetOutpaint, pendingOutpaintCount, readPendingOutpaints, type PendingOutpaint } from './outpaintRecovery'
 
 const Model3DStudio = lazy(() => import('./Model3DStudio'))
 const SketchStudio = lazy(() => import('./SketchStudio'))
@@ -117,8 +122,6 @@ const LayerSplitStudio = lazy(() => import('./LayerSplitStudio'))
 type NodeKind = 'prompt' | 'image' | 'video' | 'reference' | 'video-reference' | 'repaint' | 'outpaint' | 'group'
 type NodeStatus = 'idle' | 'generating' | 'done' | 'error'
 type RepaintBrushColor = 'red' | 'blue'
-type OutpaintInsets = { top: number; right: number; bottom: number; left: number }
-type OutpaintPreset = AspectRatioValue | 'free'
 type PromptLibraryItem = {
   id: string
   title: string
@@ -186,18 +189,17 @@ function repaintPromptBody(prompt: string) {
 function repaintPromptWithColor(prompt: string, brushColor: RepaintBrushColor) {
   return `${repaintBrushOptions[brushColor].prefix}${repaintPromptBody(prompt)}`
 }
-type ApiMode = 'mock' | 'grsai' | 'change2pro' | 'apimart'
+type ImageProvider = 'apimart' | 'fal'
+type ApiMode = 'mock' | ImageProvider
 
 const apiModeOptions: Array<{ value: ApiMode; label: string }> = [
-  { value: 'grsai', label: 'GA 全部生图模型' },
-  { value: 'change2pro', label: 'Change2Pro 生图模型' },
   { value: 'apimart', label: 'API Mart 图像 / 视频' },
+  { value: 'fal', label: 'fal 图像生成' },
   { value: 'mock', label: '本地模拟' },
 ]
 type AspectRatioValue = '16:9' | '3:2' | '4:3' | '1:1' | '3:4' | '2:3' | '9:16'
 type ImageResolutionTier = '1K' | '1.5K' | '2K' | '3K' | '4K'
 type VideoResolutionTier = '480p' | '720p' | '768P' | '1080p' | '2K' | '4k'
-type Change2ProApiFamily = 'image2' | 'nanoBanana'
 
 type ApiConfig = {
   mode: ApiMode
@@ -209,12 +211,6 @@ type ApiConfig = {
   videoResolution: VideoResolutionTier
   videoDuration: number
   size: string
-  change2ProFamily?: Change2ProApiFamily
-}
-
-type Change2ProModelOption = {
-  id: string
-  ownedBy?: string
 }
 
 type ApiMartModelOption = {
@@ -266,6 +262,8 @@ type LightDirection = {
 type WorkflowNodeData = {
   kind: NodeKind
   apiMode?: ApiMode
+  imageProvider?: ImageProvider
+  onChangeImageProvider?: (id: string, provider?: ImageProvider) => void
   generationPanelOpen?: boolean
   generationModelOptions?: Array<{ id: string; label: string }>
   imageResolutionOptions?: ImageResolutionTier[]
@@ -302,7 +300,13 @@ type WorkflowNodeData = {
   sourceWidth?: number
   sourceHeight?: number
   outpaintInsets?: OutpaintInsets
-  outpaintPreset?: OutpaintPreset
+  outpaintPreset?: string
+  outpaintProvider?: OutpaintProvider
+  outpaintJob?: OutpaintJob
+  outpaintSide?: OutpaintSide
+  outpaintBaseImageUrl?: string
+  outpaintGeneratedUrl?: string
+  outpaintCommittedInsets?: OutpaintInsets
   status: NodeStatus
   model?: string
   imageSize?: ImageResolutionTier
@@ -349,9 +353,7 @@ type WorkflowNodeData = {
   onOpenReversePrompt?: (target: ReversePromptTarget) => void
   onChangePrompt?: (id: string, prompt: string, mentions?: PromptMentionBinding[]) => void
   onLocatePromptMention?: (nodeId: string) => void
-  onChangeOutpaintInsets?: (id: string, insets: OutpaintInsets) => void
-  onApplyOutpaintPreset?: (id: string, preset: OutpaintPreset) => void
-  onResetOutpaintPrompt?: (id: string) => void
+  onOpenOutpaint?: (id: string, imageUrl?: string) => void
   onUsePrompt?: (prompt: string) => void
   onRenameGroup?: (id: string) => void
 }
@@ -723,6 +725,17 @@ type CanvasContextMenu = {
   x: number
   y: number
   flowPosition: XYPosition
+  wire?: { sourceId: string; from: XYPosition; startedAt: number | null }
+}
+
+function canvasMenuAt(client: XYPosition, flowPosition: XYPosition, wire?: CanvasContextMenu['wire']): CanvasContextMenu {
+  const rows = wire ? 2 : 5
+  return {
+    x: Math.max(8, Math.min(client.x, window.innerWidth - 190 - 8)),
+    y: Math.max(8, Math.min(client.y, window.innerHeight - (rows * 36 + 14) - 8)),
+    flowPosition,
+    wire,
+  }
 }
 
 type GroupDialogState =
@@ -731,8 +744,7 @@ type GroupDialogState =
 
 const API_STORAGE_KEY = 'node-banana-api-config'
 const API_PROFILE_STORAGE_KEY_PREFIX = 'node-banana-api-profile:'
-const CHANGE2PRO_FAMILY_PROFILE_KEY_PREFIX = 'node-banana-change2pro-profile:'
-const removedApiModes = ['agnes', 'openai', 'custom', 'volcengine'] as const
+const removedApiModes = ['agnes', 'openai', 'custom', 'volcengine', 'grsai', 'change2pro'] as const
 
 const defaultApiConfig: ApiConfig = {
   mode: 'mock',
@@ -744,20 +756,6 @@ const defaultApiConfig: ApiConfig = {
   videoResolution: '720p',
   videoDuration: 5,
   size: '1024x1024',
-}
-
-const grsAiApiConfig: Partial<ApiConfig> = {
-  mode: 'grsai',
-  endpoint: grsAiDefaultEndpoint,
-  model: defaultGrsAiModel,
-}
-
-const change2ProApiConfig: Partial<ApiConfig> = {
-  mode: 'change2pro',
-  endpoint: 'https://api.change2pro.com/v1/images/generations',
-  model: 'gpt-image-2',
-  imageSize: '1K',
-  change2ProFamily: 'image2',
 }
 
 const apiMartApiConfig: Partial<ApiConfig> = {
@@ -792,13 +790,6 @@ const apiMartModels: ApiMartModelOption[] = [
     defaultResolution: '1K',
     // Website reference limit; API Mart does not document a fixed count.
     maxReferenceImages: 14,
-  },
-  {
-    id: 'gpt-image-2',
-    label: 'GPT Image 2',
-    resolutions: ['1K', '2K', '4K'],
-    defaultResolution: '1K',
-    maxReferenceImages: 16,
   },
   {
     id: 'gpt-image-2.5-flare',
@@ -912,6 +903,45 @@ function findApiMartModel(model: string) {
   return apiMartModels.find((option) => option.id === modelId) ?? apiMartModels[0]
 }
 
+const falImageModels = apiMartModels.filter(model => falImageEndpoint(model.id)).map(model => ({
+  ...model, maxReferenceImages: falImageReferenceLimit(model.id),
+}))
+
+function providerImageModels(mode: ApiMode) {
+  if (mode === 'fal') return falImageModels
+  if (mode === 'apimart') return apiMartModels
+}
+
+function referenceEditModels(mode: ApiMode) {
+  // Reference-guided edits can send the image and a separate selection guide.
+  return providerImageModels(mode)?.filter(model => model.maxReferenceImages >= 2)
+    ?? [{ id: defaultApiConfig.model, label: '本地模拟' }]
+}
+
+function imageProviderForMode(mode: ApiMode) {
+  return mode === 'fal' || mode === 'apimart' ? mode : undefined
+}
+
+function nodeImageConfig(config: ApiConfig, data?: Pick<WorkflowNodeData, 'kind' | 'imageProvider' | 'model' | 'imageSize'>): ApiConfig {
+  const mode = data?.imageProvider === 'fal' || data?.imageProvider === 'apimart' ? data.imageProvider : config.mode
+  const models = providerImageModels(mode)
+  if (!models) return config
+  const base = mode === config.mode ? config : {
+    ...defaultApiConfig,
+    ...apiModePreset(mode),
+    ...(mode === 'apimart' && readStoredApiProfile(mode)),
+    size: config.size,
+  }
+  const selected = data?.kind === 'image' && data.model ? data.model : base.model
+  const model = models.find(item => item.id === (selected === 'gpt-image-2.6' ? 'gpt-image-2.6-flare' : selected)) ?? models[0]
+  const tier = data?.kind === 'image' ? data.imageSize ?? base.imageSize : base.imageSize
+  return {
+    ...base, ...(mode === 'fal' && { apiKey: '', endpoint: '' }),
+    mode, model: model.id,
+    imageSize: model.resolutions.includes(tier) ? tier : model.defaultResolution,
+  }
+}
+
 function findApiMartVideoModel(model?: string) {
   return apiMartVideoModels.find((option) => option.id === model) ?? apiMartVideoModels[0]
 }
@@ -922,82 +952,16 @@ function apiModelDisplayName(model: string) {
   if (apiMartModel) return apiMartModel.label
   const apiMartVideoModel = apiMartVideoModels.find((option) => option.id === model)
   if (apiMartVideoModel) return apiMartVideoModel.label
-  return findGrsAiModel(model)?.label || model
+  return model
 }
 
 function apiProfileStorageKey(mode: ApiMode) {
   return `${API_PROFILE_STORAGE_KEY_PREFIX}${mode}`
 }
 
-function change2ProFamilyProfileKey(family: Change2ProApiFamily) {
-  return `${CHANGE2PRO_FAMILY_PROFILE_KEY_PREFIX}${family}`
-}
-
-function sanitizeStoredApiValue(key: string) {
-  const saved = window.localStorage.getItem(key)
-  if (!saved) return
-  try {
-    const { bodyTemplate: _bodyTemplate, responsePath: _responsePath, ...config } = JSON.parse(saved) as Record<string, unknown>
-    void _bodyTemplate
-    void _responsePath
-    window.localStorage.setItem(key, JSON.stringify(config))
-  } catch {
-    window.localStorage.removeItem(key)
-  }
-}
-
-function change2ProFamilyFromModel(model: string): Change2ProApiFamily {
-  const value = model.trim().toLowerCase().replaceAll('_', '-').replaceAll('.', '-')
-  return /nano-?banana|gemini.*image/.test(value) ? 'nanoBanana' : 'image2'
-}
-
-function change2ProModelMatchesFamily(model: string, family: Change2ProApiFamily) {
-  const value = model.trim().toLowerCase().replaceAll('_', '-').replaceAll('.', '-')
-  if (family === 'nanoBanana') return /nano-?banana|gemini.*image/.test(value)
-  return /gpt-?image|(^|-)image2(?:-|$)/.test(value)
-}
-
-function change2ProDefaultModel(family: Change2ProApiFamily) {
-  return family === 'nanoBanana' ? 'gemini-3.1-flash-image-preview' : 'gpt-image-2'
-}
-
-function readStoredChange2ProFamilyProfile(family: Change2ProApiFamily) {
-  try {
-    const saved = window.localStorage.getItem(change2ProFamilyProfileKey(family))
-    return saved ? (JSON.parse(saved) as Partial<ApiConfig>) : null
-  } catch {
-    return null
-  }
-}
-
-function writeStoredChange2ProFamilyProfile(family: Change2ProApiFamily, config: ApiConfig) {
-  window.localStorage.setItem(
-    change2ProFamilyProfileKey(family),
-    JSON.stringify({ ...config, mode: 'change2pro', change2ProFamily: family }),
-  )
-}
-
-function readStoredApiProfile(mode: ApiMode) {
-  try {
-    if (mode === 'mock') {
-      window.localStorage.removeItem(apiProfileStorageKey(mode))
-      return null
-    }
-    const saved = window.localStorage.getItem(apiProfileStorageKey(mode))
-    if (!saved) return null
-    const { bodyTemplate: _bodyTemplate, responsePath: _responsePath, ...profile } = JSON.parse(saved) as Record<string, unknown>
-    void _bodyTemplate
-    void _responsePath
-    return profile as Partial<ApiConfig>
-  } catch {
-    return null
-  }
-}
-
 function apiModePreset(mode: ApiMode): Partial<ApiConfig> {
-  if (mode === 'grsai') return grsAiApiConfig
-  if (mode === 'change2pro') return change2ProApiConfig
   if (mode === 'apimart') return apiMartApiConfig
+  if (mode === 'fal') return { mode, model: falImageModels[0].id, imageSize: falImageModels[0].defaultResolution, apiKey: '', endpoint: '' }
   return { ...defaultApiConfig, mode: 'mock' }
 }
 
@@ -1017,35 +981,6 @@ const aspectRatioOptions: Array<{
 ]
 
 const defaultAspectRatioOption = aspectRatioOptions.find((option) => option.value === '1:1') ?? aspectRatioOptions[0]
-const change2ProImageSizes: ImageResolutionTier[] = ['1K', '2K', '4K']
-
-function change2ProSupportsImageSize(model: string) {
-  const value = model.trim().toLowerCase().replaceAll('_', '-').replaceAll('.', '-')
-  return /^(gpt-?image-?2(?:-vip)?|nano-?banana-?2|nano-?banana-?pro|gemini-3-1-flash-image-preview|gemini-3-pro-image-preview)$/.test(value)
-}
-
-function change2ProModelLabel(model: string) {
-  const value = model.trim().toLowerCase()
-  if (value === 'gemini-3.1-flash-image-preview') return 'Nano Banana 2 · gemini-3.1-flash-image-preview'
-  if (value === 'gemini-3-pro-image-preview') return 'Nano Banana Pro · gemini-3-pro-image-preview'
-  return model
-}
-
-const OUTPAINT_MAX_DIMENSION = 4096
-const outpaintPresetOptions: OutpaintPreset[] = ['free', '1:1', '4:3', '3:4', '16:9', '9:16', '2:3']
-const defaultOutpaintPrompt = `请在保持原图主体、核心构图、透视关系、镜头焦距、光照方向、色彩、材质和画面风格一致的前提下，智能补全画布新增区域。
-
-自然延续原图边缘的背景、环境、纹理和空间结构，不要拉伸、复制或移动原图主体，不要改变人物面部、姿态、服装、产品形态、文字和标识，不要添加无关主体。
-
-保持阴影、反射、景深、颗粒和清晰度一致，使新增区域与原图自然衔接、没有明显接缝。只生成扩展区域，原图保护区域保持不变。`
-
-function outpaintTargetSize(sourceWidth: number, sourceHeight: number, insets: OutpaintInsets) {
-  return {
-    width: Math.round(sourceWidth + insets.left + insets.right),
-    height: Math.round(sourceHeight + insets.top + insets.bottom),
-  }
-}
-
 function nearestAspectRatioOption(width: number, height: number) {
   const ratio = width / height
   return aspectRatioOptions.reduce((closest, option) => {
@@ -1054,54 +989,6 @@ function nearestAspectRatioOption(width: number, height: number) {
       ? option
       : closest
   }, defaultAspectRatioOption)
-}
-
-function defaultOutpaintInsets(sourceWidth: number, sourceHeight: number): OutpaintInsets {
-  const horizontal = Math.min(Math.round(sourceWidth * 0.18), Math.floor((OUTPAINT_MAX_DIMENSION - sourceWidth) / 2))
-  const vertical = Math.min(Math.round(sourceHeight * 0.18), Math.floor((OUTPAINT_MAX_DIMENSION - sourceHeight) / 2))
-  return { top: Math.max(0, vertical), right: Math.max(0, horizontal), bottom: Math.max(0, vertical), left: Math.max(0, horizontal) }
-}
-
-function outpaintInsetsForPreset(sourceWidth: number, sourceHeight: number, preset: OutpaintPreset): OutpaintInsets {
-  if (preset === 'free') return defaultOutpaintInsets(sourceWidth, sourceHeight)
-  const [ratioWidth, ratioHeight] = preset.split(':').map(Number)
-  const ratio = ratioWidth / ratioHeight
-  let targetWidth = Math.round(sourceWidth * 1.2)
-  let targetHeight = Math.round(sourceHeight * 1.2)
-  if (targetWidth / targetHeight > ratio) targetHeight = Math.ceil(targetWidth / ratio)
-  else targetWidth = Math.ceil(targetHeight * ratio)
-  const scale = Math.min(1, OUTPAINT_MAX_DIMENSION / Math.max(targetWidth, targetHeight))
-  targetWidth = Math.max(sourceWidth, Math.round(targetWidth * scale))
-  targetHeight = Math.max(sourceHeight, Math.round(targetHeight * scale))
-  const horizontal = Math.max(0, targetWidth - sourceWidth)
-  const vertical = Math.max(0, targetHeight - sourceHeight)
-  return {
-    top: Math.floor(vertical / 2),
-    right: Math.ceil(horizontal / 2),
-    bottom: Math.ceil(vertical / 2),
-    left: Math.floor(horizontal / 2),
-  }
-}
-
-function fitSourceForOutpaint(width: number, height: number) {
-  const scale = Math.min(1, 3072 / Math.max(width, height))
-  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) }
-}
-
-function outpaintDirectionSummary(insets: OutpaintInsets) {
-  const directions = [
-    insets.top > 0 ? '上方' : '',
-    insets.right > 0 ? '右侧' : '',
-    insets.bottom > 0 ? '下方' : '',
-    insets.left > 0 ? '左侧' : '',
-  ].filter(Boolean)
-  return directions.join('、') || '无'
-}
-
-function outpaintGenerationPrompt(prompt: string, sourceWidth: number, sourceHeight: number, insets: OutpaintInsets) {
-  const target = outpaintTargetSize(sourceWidth, sourceHeight, insets)
-  const ratio = nearestAspectRatioOption(target.width, target.height).label
-  return `${prompt.trim() || defaultOutpaintPrompt}\n\n扩图参数：向${outpaintDirectionSummary(insets)}扩展；上 ${insets.top}px、右 ${insets.right}px、下 ${insets.bottom}px、左 ${insets.left}px；目标比例约 ${ratio}；原图 ${sourceWidth} × ${sourceHeight}px；最终画布 ${target.width} × ${target.height}px。`
 }
 
 const referenceImageRatios = [
@@ -1184,16 +1071,18 @@ function referenceFramePixels(data: WorkflowNodeData) {
 }
 
 function getWorkflowNodeSize(node: WorkflowNode) {
-  const fallbackWidth = node.data.kind === 'outpaint' ? 410 : node.data.kind === 'repaint' ? 360 : node.data.kind === 'prompt' ? 330 : 312
-  let fallbackHeight = node.data.kind === 'outpaint' ? 780 : node.data.kind === 'repaint' ? 620 : node.data.kind === 'image' || node.data.kind === 'video' ? 680 : node.data.kind === 'reference' ? 360 : 250
+  const fallbackWidth = node.data.kind === 'repaint' ? 360 : node.data.kind === 'prompt' ? 330 : 312
+  let fallbackHeight = node.data.kind === 'repaint' ? 620 : node.data.kind === 'image' || node.data.kind === 'video' ? 680 : node.data.kind === 'reference' ? 360 : 250
   const isReference = node.data.kind === 'reference' || node.data.kind === 'video-reference'
   const measuredWidth = node.measured?.width || node.width || numericNodeDimension(node.style?.width)
   const measuredHeight = node.measured?.height || node.height || numericNodeDimension(node.style?.height)
   const referencePixels = isReference && (!measuredWidth || !measuredHeight) ? referenceFramePixels(node.data) : undefined
+  const outpaintPixels = node.data.kind === 'outpaint' ? parseImageSize(node.data.size) : undefined
   const width = measuredWidth || (referencePixels ? mediaCardWidth(referencePixels, 312)
-    : node.data.kind === 'image' || node.data.kind === 'video' ? mediaCardWidth(parseImageSize(node.data.size)) : fallbackWidth)
-  if (referencePixels) {
-    fallbackHeight = Math.ceil((width - 24) * referencePixels.height / referencePixels.width) + 100
+    : outpaintPixels ? mediaCardWidth(outpaintPixels) : node.data.kind === 'image' || node.data.kind === 'video' ? mediaCardWidth(parseImageSize(node.data.size)) : fallbackWidth)
+  const previewPixels = referencePixels || outpaintPixels
+  if (previewPixels) {
+    fallbackHeight = Math.ceil((width - 24) * previewPixels.height / previewPixels.width) + 100
   }
   return {
     width,
@@ -1272,67 +1161,70 @@ function findImageResultPosition(
   )
 }
 
-function readStoredApiConfig() {
-  try {
-    removedApiModes.forEach((mode) => window.localStorage.removeItem(`${API_PROFILE_STORAGE_KEY_PREFIX}${mode}`))
-    window.localStorage.removeItem(apiProfileStorageKey('mock'))
-    ;(['grsai', 'change2pro', 'apimart'] satisfies ApiMode[]).forEach((mode) => {
-      sanitizeStoredApiValue(apiProfileStorageKey(mode))
-    })
-    ;(['image2', 'nanoBanana'] satisfies Change2ProApiFamily[]).forEach((family) => {
-      sanitizeStoredApiValue(change2ProFamilyProfileKey(family))
-    })
-    const saved = window.localStorage.getItem(API_STORAGE_KEY)
-    if (!saved) return defaultApiConfig
-    const parsed = JSON.parse(saved) as Record<string, unknown>
-    if (removedApiModes.includes(String(parsed.mode) as (typeof removedApiModes)[number])) {
-      window.localStorage.removeItem(API_STORAGE_KEY)
-      return defaultApiConfig
-    }
-    const { bodyTemplate: _bodyTemplate, responsePath: _responsePath, ...storedConfig } = parsed
-    void _bodyTemplate
-    void _responsePath
-    const config = { ...defaultApiConfig, ...storedConfig } as ApiConfig
-    if (config.mode === 'mock') {
-      window.localStorage.setItem(API_STORAGE_KEY, JSON.stringify(defaultApiConfig))
-      return defaultApiConfig
-    }
-    if (config.mode === 'grsai') {
-      return {
-        ...config,
-        endpoint: normalizeGrsAiEndpoint(config.endpoint),
-        model: normalizeGrsAiModel(config.model),
-      }
-    }
-    if (config.mode === 'change2pro') {
-      return {
-        ...config,
-        change2ProFamily: config.change2ProFamily || change2ProFamilyFromModel(config.model),
-      }
-    }
-    if (config.mode === 'apimart') {
-      const model = findApiMartModel(config.model)
-      const videoModel = findApiMartVideoModel(config.videoModel)
-      const requestedDuration = Number(config.videoDuration)
-      return {
-        ...config,
-        endpoint: config.endpoint || apiMartApiConfig.endpoint || '',
-        model: model.id,
-        imageSize: model.resolutions.includes(config.imageSize) ? config.imageSize : model.defaultResolution,
-        videoModel: videoModel.id,
-        videoResolution: videoModel.resolutions.includes(config.videoResolution)
-          ? config.videoResolution
-          : videoModel.defaultResolution,
-        videoDuration: Number.isFinite(requestedDuration)
-          ? Math.min(videoModel.maxDuration, Math.max(videoModel.minDuration, Math.round(requestedDuration)))
-          : videoModel.defaultDuration,
-      }
-    }
-    window.localStorage.setItem(API_STORAGE_KEY, JSON.stringify(config))
-    return config
-  } catch {
-    return defaultApiConfig
+function isApiMode(value: unknown): value is ApiMode {
+  return value === 'apimart' || value === 'fal' || value === 'mock'
+}
+
+function normalizeApiConfig(mode: ApiMode, value: Partial<ApiConfig>): ApiConfig {
+  const size = typeof value.size === 'string' ? value.size : defaultApiConfig.size
+  if (mode === 'mock') return { ...defaultApiConfig, size }
+  const defaults = { ...defaultApiConfig, ...apiModePreset(mode) }
+  const models = mode === 'fal' ? falImageModels : apiMartModels
+  const selected = value.model === 'gpt-image-2.6' ? 'gpt-image-2.6-flare' : value.model
+  const model = models.find(entry => entry.id === selected) ?? models[0]
+  const video = findApiMartVideoModel(value.videoModel)
+  const duration = Number(value.videoDuration ?? video.defaultDuration)
+  return {
+    mode, size, model: model.id,
+    endpoint: mode === 'apimart' && typeof value.endpoint === 'string' && value.endpoint.trim() ? value.endpoint : defaults.endpoint,
+    apiKey: mode === 'apimart' && typeof value.apiKey === 'string' ? value.apiKey : '',
+    imageSize: value.imageSize && model.resolutions.includes(value.imageSize) ? value.imageSize : model.defaultResolution,
+    videoModel: video.id,
+    videoResolution: value.videoResolution && video.resolutions.includes(value.videoResolution) ? value.videoResolution : video.defaultResolution,
+    videoDuration: Number.isFinite(duration) ? Math.min(video.maxDuration, Math.max(video.minDuration, Math.round(duration))) : video.defaultDuration,
   }
+}
+
+// Both active and inactive profiles must shed retired settings and keys, including on an upgrade.
+function readApiStorage(key: string, expectedMode?: ApiMode): ApiConfig | null {
+  const store = window.localStorage
+  const raw = store.getItem(key)
+  if (!raw) return null
+  try {
+    const value = JSON.parse(raw)
+    const mode = value?.mode ?? expectedMode
+    if (value && typeof value === 'object' && !Array.isArray(value) && isApiMode(mode) && (!expectedMode || expectedMode === mode)) {
+      const config = normalizeApiConfig(mode, value)
+      const normalized = JSON.stringify(config)
+      if (normalized !== raw) {
+        try { store.setItem(key, normalized) } catch { /* Keep a valid profile if browser storage is full. */ }
+      }
+      return config
+    }
+  } catch { /* Discard unreadable profiles. */ }
+  store.removeItem(key)
+  return null
+}
+
+function readStoredApiProfile(mode: ApiMode) {
+  if (mode === 'mock') return null
+  try { return readApiStorage(apiProfileStorageKey(mode), mode) }
+  catch { return null }
+}
+
+function readStoredApiConfig(): ApiConfig {
+  try {
+    const store = window.localStorage
+    for (const mode of removedApiModes) store.removeItem(API_PROFILE_STORAGE_KEY_PREFIX + mode)
+    store.removeItem(apiProfileStorageKey('mock'))
+    for (let index = store.length - 1; index >= 0; index--) {
+      const key = store.key(index)
+      if (key?.startsWith('node-banana-change2pro-profile:')) store.removeItem(key)
+    }
+    readStoredApiProfile('apimart')
+    readStoredApiProfile('fal')
+    return readApiStorage(API_STORAGE_KEY) ?? defaultApiConfig
+  } catch { return defaultApiConfig }
 }
 
 function cleanNode(node: WorkflowNode): WorkflowNode {
@@ -1351,6 +1243,7 @@ function cleanNode(node: WorkflowNode): WorkflowNode {
     onReplaceVideo,
     onGenerate,
     onChangeSize,
+    onChangeImageProvider,
     onChangeImageModel,
     onChangeImageSize,
     onChangeVideoModel,
@@ -1367,9 +1260,7 @@ function cleanNode(node: WorkflowNode): WorkflowNode {
     onOpenReversePrompt,
     onChangePrompt,
     onLocatePromptMention,
-    onChangeOutpaintInsets,
-    onApplyOutpaintPreset,
-    onResetOutpaintPrompt,
+    onOpenOutpaint,
     onUsePrompt,
     onRenameGroup,
     apiMode,
@@ -1391,6 +1282,7 @@ function cleanNode(node: WorkflowNode): WorkflowNode {
   void onReplaceVideo
   void onGenerate
   void onChangeSize
+  void onChangeImageProvider
   void onChangeImageModel
   void onChangeImageSize
   void onChangeVideoModel
@@ -1407,9 +1299,7 @@ function cleanNode(node: WorkflowNode): WorkflowNode {
   void onOpenReversePrompt
   void onChangePrompt
   void onLocatePromptMention
-  void onChangeOutpaintInsets
-  void onApplyOutpaintPreset
-  void onResetOutpaintPrompt
+  void onOpenOutpaint
   void onUsePrompt
   void onRenameGroup
   void apiMode
@@ -1429,10 +1319,37 @@ function cleanNode(node: WorkflowNode): WorkflowNode {
   return { ...stableNode, data } as WorkflowNode
 }
 
-function cleanEdge(edge: Edge): Edge {
-  const { selected, ...stableEdge } = edge
+type CanvasEdge = Edge & { restored?: true; transferStartedAt?: number }
+
+function cleanEdge(edge: CanvasEdge): Edge {
+  const { selected, restored, transferStartedAt, ...stableEdge } = edge
   void selected
+  void restored
+  void transferStartedAt
   return stableEdge
+}
+
+// Called on clean project copies after original output metadata has been indexed in history.
+function migrateSavedImageSettings(data: WorkflowNodeData) {
+  const savedModel = (model: string) => model === defaultApiConfig.model ? model : findApiMartModel(model).id
+  if (data.imageProvider && !imageProviderForMode(data.imageProvider)) delete data.imageProvider
+  const retiredOutpaint = data.outpaintProvider && !isApiMode(data.outpaintProvider)
+  if (retiredOutpaint) delete data.outpaintProvider
+  if (data.kind === 'outpaint' && !data.outpaintJob && !data.outpaintGeneratedUrl &&
+      (retiredOutpaint || (data.model && savedModel(data.model) !== data.model))) data.model = flareModel
+
+  const editableImage = data.kind === 'image' && !data.layerDocument && !data.layerSplitJob && !data.upscaleJob && !data.layerElementName
+  if (data.model && (editableImage || data.kind === 'repaint')) data.model = savedModel(data.model)
+  if (data.sketch?.model) {
+    const model = savedModel(data.sketch.model)
+    if (model !== data.sketch.model) data.sketch = { ...data.sketch, model }
+  }
+  if (data.multiAngleSettings?.modelId) {
+    const modelId = savedModel(data.multiAngleSettings.modelId)
+    if (modelId !== data.multiAngleSettings.modelId) {
+      data.multiAngleSettings = { ...data.multiAngleSettings, modelId, modelLabel: apiModelDisplayName(modelId) }
+    }
+  }
 }
 
 function normalizeImportedProject(project: Partial<ProjectFile>): ProjectFile {
@@ -1444,6 +1361,10 @@ function normalizeImportedProject(project: Partial<ProjectFile>): ProjectFile {
   const history = includeCurrentResults(Array.isArray(project.history) ? project.history : [], migrated.nodes)
   const versions = indexResultVersions(history)
   const nodes = migrated.nodes.map<WorkflowNode>(node => {
+    migrateSavedImageSettings(node.data)
+    if (node.data.kind === 'outpaint' && (node.data.outpaintJob || node.data.outpaintGeneratedUrl)) return {
+      ...node, data: { ...node.data, status: 'idle', error: '有尚未取回的扩图结果，点击续查可继续原任务。' },
+    }
     const interrupted = node.data.status === 'generating' && !node.data.upscaleJob && !node.data.layerSplitJob
       && (node.data.kind === 'image' || node.data.kind === 'video' || node.data.kind === 'outpaint')
     const hasMedia = Boolean(node.data.imageUrl || node.data.videoUrl)
@@ -1569,6 +1490,8 @@ async function buildPackageProject(
         imageUrl: await cacheImage(clean.data.imageUrl),
         videoUrl: await cacheVideo(clean.data.videoUrl, clean.data.sourceName),
         sourceImageUrl: await cacheImage(clean.data.sourceImageUrl),
+        ...(clean.data.outpaintBaseImageUrl && { outpaintBaseImageUrl: await cacheImage(clean.data.outpaintBaseImageUrl) }),
+        ...(clean.data.outpaintGeneratedUrl && { outpaintGeneratedUrl: clean.data.outpaintJob ? undefined : await cacheImage(clean.data.outpaintGeneratedUrl) }),
         maskUrl: await cacheImage(clean.data.maskUrl),
         layerDocument: clean.data.layerDocument ? {
           ...clean.data.layerDocument,
@@ -1839,19 +1762,26 @@ async function requestGeneratedImage(prompt: string, config: ApiConfig, referenc
     return createMockImage(prompt, config.size)
   }
 
-  const response = await fetch('/api/images/generate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt, config, referenceImageUrls, maskUrl }),
-  })
+  let imageUrl: string
+  if (config.mode === 'fal') {
+    imageUrl = await requestFalImage({ prompt, model: config.model, size: config.size, imageSize: config.imageSize, referenceImageUrls, maskUrl })
+    if (isLocalCanvas()) {
+      try { return await cacheCanvasImage(imageUrl) } catch { return imageUrl }
+    }
+  } else {
+    const response = await fetch('/api/images/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt, config, referenceImageUrls, maskUrl }),
+    })
 
-  const json = await response.json().catch(() => null)
-  if (!response.ok) {
-    const message = typeof json?.error === 'string' ? json.error : `请求失败：${response.status} ${response.statusText}`
-    throw new Error(message)
+    const json = await response.json().catch(() => null)
+    if (!response.ok) {
+      const message = typeof json?.error === 'string' ? json.error : `请求失败：${response.status} ${response.statusText}`
+      throw new Error(message)
+    }
+    imageUrl = imageFromResponse(json)
   }
-
-  const imageUrl = imageFromResponse(json)
   if (isLocalCanvas() || imageUrl.startsWith('data:image/')) return imageUrl
   // A provider URL may expire while the canvas is open. Keep the bytes with this version when available.
   try {
@@ -1941,34 +1871,18 @@ async function validateReferenceVideoFile(file: File) {
   return metadata
 }
 
-async function requestChange2ProModels(apiKey: string) {
-  const response = await fetch('/api/change2pro/models', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ apiKey }),
-  })
-  const payload = (await response.json().catch(() => null)) as
-    | { models?: Change2ProModelOption[]; error?: string }
-    | null
-
-  if (!response.ok) {
-    throw new Error(payload?.error || `模型列表读取失败：${response.status} ${response.statusText}`)
+async function readOutpaintRaster(url: string, signal?: AbortSignal) {
+  const remote = /^https?:/i.test(url) && new URL(url).origin !== location.origin
+  let src = url
+  if (remote) src = await imageAsDataUrl(url, signal)
+  else if (url.startsWith('blob:') || (!isLocalCanvas() && !url.startsWith('data:'))) {
+    const response = await fetch(url, { signal })
+    if (!response.ok) throw new Error('扩图素材暂时无法读取（' + response.status + '）。')
+    src = await imageFileAsDataUrl(await response.blob())
   }
-  if (!payload?.models?.length) throw new Error('当前 Key 没有返回可识别的生图模型。')
-  return payload.models
-}
-
-async function imageAsDataUrl(imageUrl: string, signal?: AbortSignal) {
-  if (imageUrl.startsWith('data:image/')) return imageUrl
-  const response = await fetch('/api/images/to-data-url', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ imageUrl }),
-    signal,
-  })
-  const payload = (await response.json().catch(() => null)) as { dataUrl?: string; error?: string } | null
-  if (!response.ok || !payload?.dataUrl) throw new Error(payload?.error || '无法读取图像')
-  return payload.dataUrl
+  const image = await loadCanvasImage(src, '无法读取扩图素材，请检查图片是否可用。')
+  signal?.throwIfAborted()
+  return image
 }
 
 function imageFileAsDataUrl(file: Blob) {
@@ -2036,6 +1950,7 @@ async function readReferenceDimensions(url: string) {
 
 function referenceRequestSize(config: ApiConfig, width: number, height: number) {
   if (config.mode === 'mock') return `${width}x${height}`
+  if (config.mode === 'fal') return `${width}:${height}`
   const ratio = width / height
   if (config.mode === 'apimart' && config.model === 'midjourney-v8.2') {
     const limit = config.imageSize === '2K' ? 4 : 14
@@ -2073,59 +1988,6 @@ async function fitImageToExactSize(imageUrl: string, width: number, height: numb
   } else {
     context.drawImage(image, 0, 0, safeWidth, safeHeight)
   }
-  return cacheCanvasImage(canvas.toDataURL('image/png'))
-}
-
-async function prepareOutpaintInputs(
-  sourceImageUrl: string,
-  sourceWidth: number,
-  sourceHeight: number,
-  insets: OutpaintInsets,
-) {
-  const sourceImage = await loadCanvasImage(await imageAsDataUrl(sourceImageUrl))
-  const target = outpaintTargetSize(sourceWidth, sourceHeight, insets)
-  const referenceCanvas = document.createElement('canvas')
-  const maskCanvas = document.createElement('canvas')
-  referenceCanvas.width = maskCanvas.width = target.width
-  referenceCanvas.height = maskCanvas.height = target.height
-  const referenceContext = referenceCanvas.getContext('2d')
-  const maskContext = maskCanvas.getContext('2d')
-  if (!referenceContext || !maskContext) throw new Error('浏览器无法准备扩图画布。')
-
-  referenceContext.imageSmoothingEnabled = true
-  referenceContext.imageSmoothingQuality = 'high'
-  referenceContext.drawImage(sourceImage, insets.left, insets.top, sourceWidth, sourceHeight)
-  maskContext.clearRect(0, 0, target.width, target.height)
-  maskContext.fillStyle = '#000000'
-  maskContext.fillRect(insets.left, insets.top, sourceWidth, sourceHeight)
-
-  return {
-    referenceImageUrl: referenceCanvas.toDataURL('image/png'),
-    maskUrl: maskCanvas.toDataURL('image/png'),
-  }
-}
-
-async function compositeOutpaintResult(
-  sourceImageUrl: string,
-  generatedImageUrl: string,
-  sourceWidth: number,
-  sourceHeight: number,
-  insets: OutpaintInsets,
-) {
-  const [sourceImage, generatedImage] = await Promise.all([
-    loadCanvasImage(await imageAsDataUrl(sourceImageUrl)),
-    loadCanvasImage(await imageAsDataUrl(generatedImageUrl)),
-  ])
-  const target = outpaintTargetSize(sourceWidth, sourceHeight, insets)
-  const canvas = document.createElement('canvas')
-  canvas.width = target.width
-  canvas.height = target.height
-  const context = canvas.getContext('2d')
-  if (!context) throw new Error('浏览器无法合成扩图结果。')
-  context.imageSmoothingEnabled = true
-  context.imageSmoothingQuality = 'high'
-  context.drawImage(generatedImage, 0, 0, target.width, target.height)
-  context.drawImage(sourceImage, insets.left, insets.top, sourceWidth, sourceHeight)
   return cacheCanvasImage(canvas.toDataURL('image/png'))
 }
 
@@ -2200,161 +2062,6 @@ async function recolorRepaintMask(maskUrl: string, brushColor: RepaintBrushColor
   }
   context.putImageData(pixels, 0, 0)
   return canvas.toDataURL('image/png')
-}
-
-type OutpaintRangeEditorProps = {
-  sourceImageUrl?: string
-  resultImageUrl?: string
-  sourceWidth: number
-  sourceHeight: number
-  insets: OutpaintInsets
-  preset: OutpaintPreset
-  disabled: boolean
-  onChange: (insets: OutpaintInsets) => void
-  onApplyPreset: (preset: OutpaintPreset) => void
-}
-
-type OutpaintHandle = 'top' | 'right' | 'bottom' | 'left' | 'top-left' | 'top-right' | 'bottom-right' | 'bottom-left'
-
-function OutpaintRangeEditor({
-  sourceImageUrl,
-  resultImageUrl,
-  sourceWidth,
-  sourceHeight,
-  insets,
-  preset,
-  disabled,
-  onChange,
-  onApplyPreset,
-}: OutpaintRangeEditorProps) {
-  const stageRef = useRef<HTMLDivElement>(null)
-  const dragRef = useRef<{
-    handle: OutpaintHandle
-    pointerId: number
-    x: number
-    y: number
-    width: number
-    height: number
-    insets: OutpaintInsets
-  } | null>(null)
-  const target = outpaintTargetSize(sourceWidth, sourceHeight, insets)
-  const sourceStyle = {
-    left: `${(insets.left / target.width) * 100}%`,
-    top: `${(insets.top / target.height) * 100}%`,
-    width: `${(sourceWidth / target.width) * 100}%`,
-    height: `${(sourceHeight / target.height) * 100}%`,
-  }
-
-  const handlePointerDown = (event: ReactPointerEvent<HTMLButtonElement>, handle: OutpaintHandle) => {
-    if (disabled || !stageRef.current) return
-    event.preventDefault()
-    event.stopPropagation()
-    const rect = stageRef.current.getBoundingClientRect()
-    event.currentTarget.setPointerCapture(event.pointerId)
-    dragRef.current = {
-      handle,
-      pointerId: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
-      width: Math.max(1, rect.width),
-      height: Math.max(1, rect.height),
-      insets: { ...insets },
-    }
-  }
-
-  const handlePointerMove = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    const drag = dragRef.current
-    if (!drag || drag.pointerId !== event.pointerId || disabled) return
-    event.preventDefault()
-    const startTarget = outpaintTargetSize(sourceWidth, sourceHeight, drag.insets)
-    const dx = Math.round(((event.clientX - drag.x) / drag.width) * startTarget.width)
-    const dy = Math.round(((event.clientY - drag.y) / drag.height) * startTarget.height)
-    const next = { ...drag.insets }
-    const maxLeft = OUTPAINT_MAX_DIMENSION - sourceWidth - drag.insets.right
-    const maxRight = OUTPAINT_MAX_DIMENSION - sourceWidth - drag.insets.left
-    const maxTop = OUTPAINT_MAX_DIMENSION - sourceHeight - drag.insets.bottom
-    const maxBottom = OUTPAINT_MAX_DIMENSION - sourceHeight - drag.insets.top
-
-    if (drag.handle.includes('left')) next.left = Math.max(0, Math.min(maxLeft, drag.insets.left - dx))
-    if (drag.handle.includes('right')) next.right = Math.max(0, Math.min(maxRight, drag.insets.right + dx))
-    if (drag.handle.includes('top')) next.top = Math.max(0, Math.min(maxTop, drag.insets.top - dy))
-    if (drag.handle.includes('bottom')) next.bottom = Math.max(0, Math.min(maxBottom, drag.insets.bottom + dy))
-    onChange(next)
-  }
-
-  const stopDragging = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    if (dragRef.current?.pointerId === event.pointerId) dragRef.current = null
-  }
-
-  const handles: Array<{ value: OutpaintHandle; label: string }> = [
-    { value: 'top', label: '拖动上边界' },
-    { value: 'right', label: '拖动右边界' },
-    { value: 'bottom', label: '拖动下边界' },
-    { value: 'left', label: '拖动左边界' },
-    { value: 'top-left', label: '拖动左上角' },
-    { value: 'top-right', label: '拖动右上角' },
-    { value: 'bottom-right', label: '拖动右下角' },
-    { value: 'bottom-left', label: '拖动左下角' },
-  ]
-
-  return (
-    <section className="outpaint-editor nodrag nopan nowheel" aria-label="扩图范围编辑器">
-      <div className="outpaint-editor-heading">
-        <span>扩展范围</span>
-        <output>{target.width} × {target.height}px</output>
-      </div>
-      <div
-        ref={stageRef}
-        className="outpaint-stage"
-        style={{ aspectRatio: `${target.width} / ${target.height}` }}
-      >
-        {resultImageUrl && <img className="outpaint-result" src={resultImageUrl} alt="扩图结果" draggable={false} />}
-        {sourceImageUrl ? (
-          <img className="outpaint-source" src={sourceImageUrl} alt="原图保护区域" draggable={false} style={sourceStyle} />
-        ) : (
-          <div className="outpaint-source outpaint-source-empty" style={sourceStyle}><ImageIcon size={24} /></div>
-        )}
-        <div className="outpaint-protected-outline" style={sourceStyle}>
-          <span>原图保护区</span>
-        </div>
-        {handles.map((handle) => (
-          <button
-            key={handle.value}
-            type="button"
-            className={`outpaint-handle ${handle.value}`}
-            aria-label={handle.label}
-            title={handle.label}
-            disabled={disabled}
-            onPointerDown={(event) => handlePointerDown(event, handle.value)}
-            onPointerMove={handlePointerMove}
-            onPointerUp={stopDragging}
-            onPointerCancel={stopDragging}
-          />
-        ))}
-      </div>
-      <div className="outpaint-inset-values" aria-label="四向扩展像素">
-        <span>上 <strong>{insets.top}</strong></span>
-        <span>右 <strong>{insets.right}</strong></span>
-        <span>下 <strong>{insets.bottom}</strong></span>
-        <span>左 <strong>{insets.left}</strong></span>
-      </div>
-      <div className="outpaint-presets" role="group" aria-label="扩图比例">
-        {outpaintPresetOptions.map((option) => (
-          <button
-            key={option}
-            type="button"
-            className={preset === option ? 'active' : ''}
-            aria-pressed={preset === option}
-            disabled={disabled}
-            onClick={() => onApplyPreset(option)}
-          >
-            {option === 'free' ? '自由' : option}
-          </button>
-        ))}
-      </div>
-      <p className="outpaint-editor-hint">拖动外框四边或四角，原图区域始终保持不变。</p>
-    </section>
-  )
 }
 
 function LightDirectionControl({
@@ -2652,14 +2359,12 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   const referencePixels = isReference || isVideoReference ? referenceDimensions || referenceFramePixels(data) : undefined
   const referenceImageRatio = referenceDimensions ? getReferenceImageRatio(referenceDimensions.width, referenceDimensions.height) : '—'
   const referencePixelSize = referenceDimensions ? `${referenceDimensions.width} × ${referenceDimensions.height}` : ''
-  const cardWidth = referencePixels ? mediaCardWidth(referencePixels, 312) : isImage || isVideo ? mediaCardWidth(nodePixelSize) : undefined
+  const cardWidth = referencePixels ? mediaCardWidth(referencePixels, 312) : isImage || isVideo || isOutpaint ? mediaCardWidth(nodePixelSize) : undefined
   const nodeFrameAspectRatio = `${nodePixelSize.width} / ${nodePixelSize.height}`
   const sourceWidth = data.sourceWidth || 1024
   const sourceHeight = data.sourceHeight || 1024
-  const outpaintInsets = data.outpaintInsets || defaultOutpaintInsets(sourceWidth, sourceHeight)
-  const outpaintPreset = data.outpaintPreset || 'free'
   const configuredModelName = data.model?.trim() || ''
-  const usesApiMartNodeSettings = data.apiMode === 'apimart'
+  const usesNodeModelSettings = data.apiMode === 'apimart' || data.apiMode === 'fal'
   const imageModelConfig = findApiMartModel(configuredModelName)
   const selectedImageSize = data.imageSize && imageModelConfig.resolutions.includes(data.imageSize)
     ? data.imageSize
@@ -2674,10 +2379,10 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
     ? Math.min(videoModelConfig.maxDuration, Math.max(videoModelConfig.minDuration, Math.round(requestedVideoDuration)))
     : videoModelConfig.defaultDuration
   const panelOpen = supportsPromptMentions && (data.generationPanelOpen ?? selected)
-  const imageResolutionOptions = data.imageResolutionOptions ?? (usesApiMartNodeSettings ? imageModelConfig.resolutions : [])
+  const imageResolutionOptions = data.imageResolutionOptions ?? (usesNodeModelSettings ? imageModelConfig.resolutions : [])
   const supportsReferenceVideo = isVideo && videoModelConfig.maxReferenceVideos > 0
-  const modelOptions = data.generationModelOptions ?? (isVideo ? apiMartVideoModels : usesApiMartNodeSettings ? apiMartModels : [{ id: configuredModelName, label: apiModelDisplayName(configuredModelName) || '当前模型' }])
-  const selectedModelId = isVideo ? videoModelConfig.id : usesApiMartNodeSettings ? imageModelConfig.id : configuredModelName
+  const modelOptions = data.generationModelOptions ?? (isVideo ? apiMartVideoModels : data.apiMode === 'fal' ? falImageModels : usesNodeModelSettings ? apiMartModels : [{ id: configuredModelName, label: apiModelDisplayName(configuredModelName) || '当前模型' }])
+  const selectedModelId = isVideo ? videoModelConfig.id : usesNodeModelSettings ? imageModelConfig.id : configuredModelName
   const selectedModelLabel = modelOptions.find((model) => model.id === selectedModelId)?.label || apiModelDisplayName(configuredModelName) || '当前模型'
   const nodeTitle = isUpscaleResult ? `高清修复 · ${data.upscaleJob!.factor}× · ${nodePixelSize.width} × ${nodePixelSize.height}` : data.layerElementName ? `图层 · ${data.layerElementName}` : isLayerSplitResult
     ? `分层结果 · ${data.layerDocument ? `${data.layerDocument.layers.length} 个图层` : '图层拆分'}`
@@ -2688,7 +2393,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
     : isReference || isVideoReference
       ? (data.sourceName || data.title)
       : isImage || isVideo
-        ? (apiModelDisplayName(configuredModelName) || data.title)
+        ? (isImage && data.apiMode === 'fal' ? 'fal · ' : '') + (apiModelDisplayName(configuredModelName) || data.title)
         : data.title
   const imageInputSlots = isImage || isVideo
     ? data.imageInputSlots?.length
@@ -2837,19 +2542,14 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
     <div className="image-prompt-control nodrag nopan nowheel">
       <span className="image-prompt-heading">
         <span>提示词</span>
-        {isOutpaint && (
-          <button type="button" onClick={() => data.onResetOutpaintPrompt?.(nodeId)} disabled={isGenerating}>
-            恢复默认
-          </button>
-        )}
       </span>
       <div className="prompt-editor-shell">
         <textarea
           ref={promptTextareaRef}
           aria-label={isVideo ? '视频生成提示词' : isImage ? '图像生成提示词' : '提示词'}
           value={promptDraft}
-          rows={isOutpaint ? 6 : 4}
-          placeholder={isOutpaint ? '描述希望扩展出的画面内容' : supportsPromptMentions ? '输入提示词，键入 @ 引用已连接素材' : '输入提示词'}
+          rows={4}
+          placeholder={supportsPromptMentions ? '输入提示词，键入 @ 引用已连接素材' : '输入提示词'}
           onCompositionStart={() => {
             isPromptComposingRef.current = true
           }}
@@ -3024,6 +2724,9 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
               </button>
             </>
           )}
+          <button type="button" disabled={!shownImageUrl || isGenerating} title="扩展图片画布" onClick={() => data.onOpenOutpaint?.(nodeId, shownImageUrl)}>
+            <Expand size={14} />AI 扩图
+          </button>
           <button type="button" disabled={!shownImageUrl} title={shownImageUrl ? '从当前图片反推提示词' : '请先上传或生成图片'}
             onClick={() => shownImageUrl && data.onOpenReversePrompt?.({ nodeId, imageUrl: shownImageUrl, versionIndex: viewedVersion ? versions?.viewedIndex : undefined })}>
             <ScanText size={14} />提示词反推
@@ -3127,10 +2830,8 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
         )}
       </div>
 
-      {isOutpaint && promptEditor}
-
-      {(isImage || isReference) && (
-        shownImageUrl && !isGenerating ? (
+      {(isImage || isReference || isOutpaint) && (
+        shownImageUrl && (!isGenerating || isOutpaint) ? (
           isReference && (data.model3DSceneId || data.sketch) ? (
             <button
               className="model3d-reference-preview nodrag nopan nowheel"
@@ -3154,14 +2855,14 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
               src={shownImageUrl}
               alt={isReference ? (data.sourceName || data.title) : data.title}
               draggable={false}
-              style={isImage ? { aspectRatio: nodeFrameAspectRatio } : undefined}
+              style={isImage || isOutpaint ? { aspectRatio: nodeFrameAspectRatio } : undefined}
               onLoad={({ currentTarget: img }) => rememberDecodedSize(shownImageUrl, img.naturalWidth, img.naturalHeight)}
             />
           )
         ) : (
           <div
             className={`node-empty ${isGenerating ? 'generating' : ''}`}
-            style={isImage ? { aspectRatio: nodeFrameAspectRatio } : undefined}
+            style={isImage || isOutpaint ? { aspectRatio: nodeFrameAspectRatio } : undefined}
             aria-live="polite"
           >
             {isGenerating ? (
@@ -3242,20 +2943,6 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             )}
           </div>
         )
-      )}
-
-      {isOutpaint && (
-        <OutpaintRangeEditor
-          sourceImageUrl={data.sourceImageUrl}
-          resultImageUrl={data.imageUrl ? shownImageUrl : undefined}
-          sourceWidth={sourceWidth}
-          sourceHeight={sourceHeight}
-          insets={outpaintInsets}
-          preset={outpaintPreset}
-          disabled={isGenerating}
-          onChange={(insets) => data.onChangeOutpaintInsets?.(nodeId, insets)}
-          onApplyPreset={(preset) => data.onApplyOutpaintPreset?.(nodeId, preset)}
-        />
       )}
 
       {data.error && <div className="node-error">{data.error}</div>}
@@ -3376,12 +3063,12 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
               <button
                 className="node-run-button nodrag nopan"
                 type="button"
-                title={isGenerating ? '正在生成' : '运行扩图'}
-                aria-label={isGenerating ? '正在生成' : '运行扩图'}
+                title={data.outpaintJob || data.outpaintGeneratedUrl ? '继续获取原扩图任务' : '打开扩图编辑器'}
+                aria-label={data.outpaintJob || data.outpaintGeneratedUrl ? '继续获取扩图结果' : '编辑扩图'}
                 onClick={() => data.onGenerate?.(nodeId)}
                 disabled={isGenerating}
               >
-                Run
+                {data.outpaintJob || data.outpaintGeneratedUrl ? '续查' : <Expand size={15}/>}
               </button>
             ) : !isImage && !isVideo && !isRepaint ? (
               <button type="button" title="删除节点" onClick={() => data.onDelete?.(nodeId)}>
@@ -3398,15 +3085,9 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
         className={`node-handle output-handle ${data.outputConnected ? 'connected' : ''}`}
         aria-label={isVideo || isVideoReference ? 'Video 输出' : 'Image 输出'}
         title={
-          isReference
-            ? '向右拖出生成图像框'
-            : isVideo || isVideoReference
-              ? '连接到视频生成框的 Video 输入'
-              : isImage
-              ? '向右拖出并连接新的图像生成框'
-              : isOutpaint
-                  ? '扩图完成后向右拖出生成图像框'
-                : undefined
+          isVideo || isVideoReference
+            ? '拖到空白处创建视频生成框，或连接到 Video 输入'
+            : '拖到空白处选择图像生成或视频生成'
         }
       />
     </div>
@@ -3420,6 +3101,19 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
       >
         {promptEditor}
         <div className={`generation-panel-settings ${isVideo ? 'video-generation-settings' : 'image-generation-toolbar'}`}>
+          {isImage && (
+            <div className="generation-setting">
+              <span>生图 API</span>
+              <GenerationSelect
+                label="生图 API" menuLabel="选择生图服务商"
+                value={data.imageProvider || 'default'}
+                options={[{ value: 'default', label: '跟随顶部' }, { value: 'apimart', label: 'API Mart' }, { value: 'fal', label: 'fal' }]}
+                disabled={isGenerating}
+                onChange={value => data.onChangeImageProvider?.(nodeId, value === 'default' ? undefined : value as ImageProvider)}
+                onOpen={() => ensurePanelVisibleRef.current?.(nodeId)}
+              />
+            </div>
+          )}
           <div className="generation-setting generation-model-setting">
             <span>模型</span>
             <GenerationSelect
@@ -3510,10 +3204,15 @@ export default function App() {
   const referenceVideoInputRef = useRef<HTMLInputElement>(null)
   const openedProjectHandleRef = useRef<ProjectArchiveFileHandle | null>(null)
   const pendingNodePositionRef = useRef<XYPosition | null>(null)
+  const pendingInputAnchors = useRef(new Map<string, { position: XYPosition; handleId: string }>())
   const connectingFromNodeIdRef = useRef<string | null>(null)
+  const wireDragStartedAt = useRef<number | null>(null)
+  const renderConnectionLine = useCallback((props: ConnectionLineComponentProps) => (
+    <WorkflowConnectionLine {...props} startedAt={wireDragStartedAt.current ?? undefined} />
+  ), [])
   const [nodes, setNodes, onNodesChange] = useNodesState<WorkflowNode>([])
   const [fitViewOnInit, setFitViewOnInit] = useState(true)
-  const [edges, setEdges] = useEdgesState<Edge>([])
+  const [edges, setEdges] = useEdgesState<CanvasEdge>([])
   const [, setPrompt] = useState(starterPrompt)
   const [projectName, setProjectName] = useState('未命名项目')
   const [dirty, setDirty] = useState(false)
@@ -3521,11 +3220,14 @@ export default function App() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [showSettings, setShowSettings] = useState(false)
   const [settingsTab, setSettingsTab] = useState<ApiSettingsTab>('generation')
+  const [martKeyDraft, setMartKeyDraft] = useState<string | null>(null)
   const [showModelStudio, setShowModelStudio] = useState(false)
   const [sketchSession, setSketchSession] = useState<{ nodeId: string | null; document?: SketchDocument } | null>(null)
   const [elementEditSession, setElementEditSession] = useState<{
     nodeId: string
     sourceImageUrl: string
+    provider: ApiMode
+    modelId: string
   } | null>(null)
   const [multiAngleSession, setMultiAngleSession] = useState<{
     nodeId: string
@@ -3534,6 +3236,14 @@ export default function App() {
   const [layerSplitSession, setLayerSplitSession] = useState<{ nodeId: string; sourceImageUrl: string } | null>(null)
   const [layerJobProgress, setLayerJobProgress] = useState<Record<string, string>>({})
   const activeLayerRunsRef = useRef(new Map<string, AbortController>())
+  const [outpaintSession, setOutpaintSession] = useState<OutpaintSession | null>(null)
+  const [pendingOutpaints, setPendingOutpaints] = useState(0)
+  const refreshOutpaints = useCallback(() => { void pendingOutpaintCount().then(setPendingOutpaints).catch(() => {}) }, [])
+  useEffect(() => { refreshOutpaints() }, [refreshOutpaints])
+  const activeOutpaints = useRef(new Map<string, AbortController>())
+  const outpaintOpening = useRef(0)
+  const startedOutpaintSession = useRef<OutpaintSession | null>(null)
+  useEffect(() => { if (!outpaintSession) startedOutpaintSession.current = null }, [outpaintSession])
   const [upscaleSession, setUpscaleSession] = useState<{ nodeId: string; sourceImageUrl: string } | null>(null)
   const [upscaleProgress, setUpscaleProgress] = useState<Record<string, string>>({})
   const activeUpscaleRunsRef = useRef(new Map<string, AbortController>())
@@ -3553,10 +3263,8 @@ export default function App() {
   const [groupDialog, setGroupDialog] = useState<GroupDialogState | null>(null)
   const [groupNameDraft, setGroupNameDraft] = useState('')
   const [apiConfig, setApiConfig] = useState<ApiConfig>(() => readStoredApiConfig())
-  const [change2ProModels, setChange2ProModels] = useState<Change2ProModelOption[]>([])
-  const [change2ProModelStatus, setChange2ProModelStatus] = useState<'idle' | 'loading' | 'success' | 'error'>('idle')
-  const [change2ProModelMessage, setChange2ProModelMessage] = useState('')
-  const change2ProModelRequestIdRef = useRef(0)
+  const falConfig = useFalConfig()
+  const generationApiReady = apiConfig.mode === 'fal' ? falConfigReady(falConfig) : Boolean(apiConfig.apiKey.trim())
   const [history, setHistory] = useState<GenerationRecord[]>([])
   const localMediaCleanup = isLocalCanvas()
   const deleteUnusedAsset = useResultAssetCleanup(nodes, history, mediaClipboard)
@@ -3581,77 +3289,21 @@ export default function App() {
   const [openedProjectFileName, setOpenedProjectFileName] = useState('')
   const [, setToast] = useState('已准备好，默认使用本地模拟生成。')
 
-  function openApiSettings(tab?: ApiSettingsTab) {
+  function openApiSettings(tab?: ApiSettingsTab, forMartFill = false) {
+    setMartKeyDraft(forMartFill && apiConfig.mode !== 'apimart' ? readStoredApiProfile('apimart')?.apiKey ?? '' : null)
     if (tab) setSettingsTab(tab)
     setShowSettings(true)
   }
 
   const imageGenerationModelOptions = useMemo<MultiAngleModelOption[]>(() => (
-    apiConfig.mode === 'apimart'
-      ? apiMartModels.map(({ id: modelId, label }) => ({ id: modelId, label }))
-      : apiConfig.mode === 'grsai'
-        ? grsAiModelGroups.flatMap((group) => group.models.map((model) => ({ id: grsAiModelSelectionValue(model), label: model.label })))
-        : apiConfig.mode === 'change2pro' && change2ProModels.length
-          ? change2ProModels.map((model) => ({ id: model.id, label: change2ProModelLabel(model.id) }))
-          : [{ id: apiConfig.model, label: apiModelDisplayName(apiConfig.model) || '本地模拟' }]
-  ), [apiConfig.mode, apiConfig.model, change2ProModels])
+    providerImageModels(apiConfig.mode) ?? [{ id: apiConfig.model, label: '本地模拟' }]
+  ), [apiConfig.mode, apiConfig.model])
 
   const markDirty = useCallback(() => setDirty(true), [])
 
   useEffect(() => {
     void removeRetiredModel3DData().catch(() => setToast('旧 3D 数据暂未清理，打开模型时会重新处理。'))
   }, [])
-
-  useEffect(() => {
-    removedApiModes.forEach((mode) => window.localStorage.removeItem(`${API_PROFILE_STORAGE_KEY_PREFIX}${mode}`))
-    if (!removedApiModes.includes(String(apiConfig.mode) as (typeof removedApiModes)[number])) return
-    window.localStorage.removeItem(API_STORAGE_KEY)
-    setApiConfig(defaultApiConfig)
-  }, [apiConfig.mode])
-
-  const loadChange2ProModels = useCallback(async () => {
-    const apiKey = apiConfig.apiKey.trim()
-    const family = apiConfig.change2ProFamily || change2ProFamilyFromModel(apiConfig.model)
-    if (!apiKey) {
-      setChange2ProModels([])
-      setChange2ProModelStatus('idle')
-      setChange2ProModelMessage(`请先填写 ${family === 'image2' ? 'Image 2.5' : 'Nano Banana'} API Key。`)
-      return
-    }
-
-    const requestId = change2ProModelRequestIdRef.current + 1
-    change2ProModelRequestIdRef.current = requestId
-    setChange2ProModelStatus('loading')
-    setChange2ProModelMessage('正在读取当前 Key 可用的生图模型…')
-
-    try {
-      const availableModels = await requestChange2ProModels(apiKey)
-      if (change2ProModelRequestIdRef.current !== requestId) return
-      const models = availableModels.filter((model) => change2ProModelMatchesFamily(model.id, family))
-      if (!models.length) {
-        throw new Error(`当前 Key 没有返回可用的 ${family === 'image2' ? 'Image 2.5' : 'Nano Banana'} 模型。`)
-      }
-      setChange2ProModels(models)
-      setChange2ProModelStatus('success')
-      setChange2ProModelMessage(`已从对应 API 读取 ${models.length} 个${family === 'image2' ? ' Image 2.5' : ' Nano Banana'} 模型。`)
-      setApiConfig((current) => {
-        const currentFamily = current.change2ProFamily || change2ProFamilyFromModel(current.model)
-        if (current.mode !== 'change2pro' || current.apiKey.trim() !== apiKey || currentFamily !== family) return current
-        if (models.some((model) => model.id === current.model)) return current
-        const next = { ...current, model: models[0].id, change2ProFamily: family }
-        window.localStorage.setItem(API_STORAGE_KEY, JSON.stringify(next))
-        window.localStorage.setItem(apiProfileStorageKey(next.mode), JSON.stringify(next))
-        writeStoredChange2ProFamilyProfile(family, next)
-        return next
-      })
-    } catch (error) {
-      if (change2ProModelRequestIdRef.current !== requestId) return
-      const message = error instanceof Error ? error.message : '模型列表读取失败。'
-      setChange2ProModels([])
-      setChange2ProModelStatus('error')
-      setChange2ProModelMessage(message)
-    }
-  }, [apiConfig.apiKey, apiConfig.change2ProFamily, apiConfig.model])
 
   useEffect(() => {
     const migrated = migrateLegacyPromptNodes(nodes, edges)
@@ -3662,27 +3314,27 @@ export default function App() {
     setEdges(normalizeImageInputEdges(migrated.edges, migrated.nodes))
   }, [nodes, edges, setNodes, setEdges, markDirty])
 
-  useEffect(() => {
-    if (((!showSettings || settingsTab !== 'generation') && !multiAngleSession) || apiConfig.mode !== 'change2pro') return
-    if (apiConfig.apiKey.trim().length < 8) {
-      setChange2ProModels([])
-      setChange2ProModelStatus('idle')
-      setChange2ProModelMessage('填写 Change2Pro API Key 后将自动读取生图模型。')
-      return
-    }
-
-    const timer = window.setTimeout(() => {
-      void loadChange2ProModels()
-    }, 500)
-    return () => window.clearTimeout(timer)
-  }, [apiConfig.apiKey, apiConfig.change2ProFamily, apiConfig.mode, loadChange2ProModels, multiAngleSession, showSettings, settingsTab])
-
   const handleNodesChange = useCallback(
     (changes: NodeChange<WorkflowNode>[]) => {
-      onNodesChange(changes)
+      const positions: NodeChange<WorkflowNode>[] = []
+      for (const change of changes) {
+        if (change.type === 'remove') pendingInputAnchors.current.delete(change.id)
+        if (change.type !== 'dimensions') continue
+        const anchor = pendingInputAnchors.current.get(change.id)
+        if (!anchor) continue
+        // Align the measured input socket with the release point, for every aspect ratio and zoom.
+        const handle = flowInstance?.getInternalNode(change.id)?.internals.handleBounds?.target?.find(input => input.id === anchor.handleId)
+        if (!handle) continue
+        positions.push({ type: 'position', id: change.id, position: {
+          x: anchor.position.x - handle.x - handle.width / 2,
+          y: anchor.position.y - handle.y - handle.height / 2,
+        } })
+        pendingInputAnchors.current.delete(change.id)
+      }
+      onNodesChange(positions.length ? [...changes, ...positions] : changes)
       markDirty()
     },
-    [markDirty, onNodesChange],
+    [flowInstance, markDirty, onNodesChange],
   )
 
   const handleEdgesChange = useCallback(
@@ -3720,42 +3372,17 @@ export default function App() {
         }
       }
 
-      setEdges((current) => normalizeImageInputEdges(addEdge(connection, current), nodes))
-      if (targetNode?.data.kind === 'outpaint' && targetsImageInput && sourceNode?.data.imageUrl) {
-        void (async () => {
-          try {
-            const sourceImage = await loadCanvasImage(await imageAsDataUrl(sourceNode.data.imageUrl as string))
-            const sourceSize = fitSourceForOutpaint(sourceImage.naturalWidth, sourceImage.naturalHeight)
-            const outpaintPreset = targetNode.data.outpaintPreset || 'free'
-            const outpaintInsets = outpaintPreset === 'free'
-              ? defaultOutpaintInsets(sourceSize.width, sourceSize.height)
-              : outpaintInsetsForPreset(sourceSize.width, sourceSize.height, outpaintPreset)
-            const target = outpaintTargetSize(sourceSize.width, sourceSize.height, outpaintInsets)
-            setNodes((current) =>
-              current.map((node) =>
-                node.id === targetNode.id
-                  ? {
-                      ...node,
-                      data: {
-                        ...node.data,
-                        sourceImageUrl: sourceNode.data.imageUrl,
-                        sourceWidth: sourceSize.width,
-                        sourceHeight: sourceSize.height,
-                        outpaintInsets,
-                        size: nearestAspectRatioOption(target.width, target.height).size,
-                        imageUrl: undefined,
-                        status: 'idle',
-                        error: undefined,
-                      },
-                    }
-                  : node,
-              ),
-            )
-            setToast('图片已连接，扩图范围已按原图尺寸更新。')
-          } catch {
-            setToast('图片已连接，但暂时无法读取原图尺寸。')
-          }
-        })()
+      if (targetNode?.data.kind === 'outpaint' && (targetNode.data.outpaintJob || targetNode.data.outpaintGeneratedUrl || targetNode.data.status === 'generating')) {
+        setToast('请先完成当前扩图任务。')
+        return
+      }
+      const edge = { ...connection, transferStartedAt: settleWireDrag(wireDragStartedAt.current) }
+      setEdges((current) => normalizeImageInputEdges(addEdge(edge, current), nodes))
+      if (targetNode?.data.kind === 'outpaint' && targetsImageInput) {
+        setNodes(current => current.map(node => node.id === targetNode.id ? { ...node, data: { ...node.data,
+          sourceImageUrl: sourceNode?.data.imageUrl, outpaintInsets: undefined, outpaintCommittedInsets: undefined,
+          sourceWidth: undefined, sourceHeight: undefined, error: undefined,
+        } } : node))
       }
       markDirty()
     },
@@ -3787,7 +3414,8 @@ export default function App() {
     if (!node || node.data.status === 'generating' || !versions || versions.viewedIndex === versions.outputIndex) return
     const version = versions.items[versions.viewedIndex]
     setHistory(current => includeCurrentResults(current, [node]))
-    updateNodeData(nodeId, { ...versionMedia(version), outputVersion: versions.viewedIndex + 1 })
+    updateNodeData(nodeId, { ...versionMedia(version), outputVersion: versions.viewedIndex + 1,
+      ...(node.data.kind === 'outpaint' && { outpaintCommittedInsets: undefined }) })
   }
 
   function askDeleteVersion(nodeId: string, index: number) {
@@ -3827,6 +3455,7 @@ export default function App() {
         Object.assign(patch, { imageUrl: undefined, videoUrl: undefined, videoDurationSeconds: undefined, error: undefined, status: 'idle' })
       }
       if (index === versions.outputIndex && output?.url !== version.url) {
+        if (node.data.kind === 'outpaint') patch.outpaintCommittedInsets = undefined
         removedMedia.push(node.data.layerDocument, node.data.fineLayerDraft)
         Object.assign(patch, { layerDocument: undefined, fineLayerDraft: undefined })
         if (node.data.layerDocument || node.data.layerSplitJob || node.data.upscaleJob) {
@@ -3904,6 +3533,12 @@ export default function App() {
     (nodeIds: string[]) => {
       const idsToDelete = collectNodeFamilyIds(nodeIds, nodes)
       if (!idsToDelete.size) return
+      setOutpaintSession(current => current && (idsToDelete.has(current.ownerId) || idsToDelete.has(current.resultId || '')) ? null : current)
+      for (const node of nodes) {
+        if (!idsToDelete.has(node.id) || node.data.kind !== 'outpaint') continue
+        activeOutpaints.current.get(node.id)?.abort()
+        if (node.data.outpaintJob) void forgetOutpaint(node.data.outpaintJob).then(refreshOutpaints).catch(() => {})
+      }
       setReversePromptTarget(current => current && idsToDelete.has(current.nodeId) ? null : current)
 
       const remainingSceneIds = new Set(
@@ -3936,7 +3571,7 @@ export default function App() {
       markDirty()
       setToast(idsToDelete.size > 1 ? `已删除 ${idsToDelete.size} 个画布节点。` : '已删除选中的画布节点。')
     },
-    [markDirty, nodes, setEdges, setNodes],
+    [markDirty, nodes, refreshOutpaints, setEdges, setNodes],
   )
 
   const deleteNode = useCallback(
@@ -4065,7 +3700,7 @@ export default function App() {
 
   const handleDeleteKey = useCallback(
     (event: KeyboardEvent) => {
-      if (event.key !== 'Delete' || showSettings || showModelStudio || sketchSession || elementEditSession || multiAngleSession || layerSplitSession || upscaleSession || reversePromptTarget || groupDialog || resultPreview || versionDeletion || lightDirectionNodeId || isKeyboardControlTarget(event.target)) return
+      if (event.key !== 'Delete' || showSettings || showModelStudio || sketchSession || elementEditSession || multiAngleSession || layerSplitSession || upscaleSession || outpaintSession || reversePromptTarget || groupDialog || resultPreview || versionDeletion || lightDirectionNodeId || isKeyboardControlTarget(event.target)) return
 
       const selectedNodeIds = nodes.filter((node) => node.selected).map((node) => node.id)
       if (selectedNodeId && !selectedNodeIds.includes(selectedNodeId)) selectedNodeIds.push(selectedNodeId)
@@ -4074,7 +3709,7 @@ export default function App() {
       event.preventDefault()
       deleteNodesByIds(selectedNodeIds)
     },
-    [deleteNodesByIds, elementEditSession, groupDialog, resultPreview, reversePromptTarget, versionDeletion, lightDirectionNodeId, multiAngleSession, layerSplitSession, upscaleSession, nodes, selectedNodeId, showModelStudio, sketchSession, showSettings],
+    [deleteNodesByIds, elementEditSession, groupDialog, resultPreview, reversePromptTarget, versionDeletion, lightDirectionNodeId, multiAngleSession, layerSplitSession, upscaleSession, outpaintSession, nodes, selectedNodeId, showModelStudio, sketchSession, showSettings],
   )
 
   useEffect(() => {
@@ -4151,6 +3786,13 @@ export default function App() {
     [updateNodeData],
   )
 
+  const changeNodeImageProvider = (nodeId: string, imageProvider?: ImageProvider) => {
+    const node = nodes.find(item => item.id === nodeId)
+    if (!node || node.data.kind !== 'image') return
+    const config = nodeImageConfig(apiConfig, { ...node.data, imageProvider })
+    updateNodeData(nodeId, { imageProvider, model: config.model, imageSize: config.imageSize, error: undefined })
+  }
+
   const changeNodeImageModel = useCallback(
     (nodeId: string, modelId: string) => {
       const model = findApiMartModel(modelId)
@@ -4167,12 +3809,12 @@ export default function App() {
   const changeNodeImageSize = useCallback(
     (nodeId: string, imageSize: ImageResolutionTier) => {
       const node = nodes.find((item) => item.id === nodeId)
-      const model = findApiMartModel(node?.data.model || apiConfig.model)
+      const model = findApiMartModel(nodeImageConfig(apiConfig, node?.data).model)
       const nextImageSize = model.resolutions.includes(imageSize) ? imageSize : model.defaultResolution
       updateNodeData(nodeId, { imageSize: nextImageSize, error: undefined })
       setToast(`图像清晰度已设为 ${nextImageSize}。`)
     },
-    [apiConfig.model, nodes, updateNodeData],
+    [apiConfig, nodes, updateNodeData],
   )
 
   const changeNodeVideoModel = useCallback(
@@ -4255,110 +3897,6 @@ export default function App() {
     [flowInstance, nodes, setNodes],
   )
 
-  const changeNodeOutpaintInsets = useCallback(
-    (nodeId: string, outpaintInsets: OutpaintInsets) => {
-      const node = nodes.find((item) => item.id === nodeId)
-      if (!node) return
-      const target = outpaintTargetSize(node.data.sourceWidth || 1024, node.data.sourceHeight || 1024, outpaintInsets)
-      updateNodeData(nodeId, {
-        outpaintInsets,
-        outpaintPreset: 'free',
-        size: nearestAspectRatioOption(target.width, target.height).size,
-        imageUrl: undefined,
-        status: 'idle',
-      })
-    },
-    [nodes, updateNodeData],
-  )
-
-  const applyNodeOutpaintPreset = useCallback(
-    (nodeId: string, outpaintPreset: OutpaintPreset) => {
-      const node = nodes.find((item) => item.id === nodeId)
-      if (!node) return
-      const sourceWidth = node.data.sourceWidth || 1024
-      const sourceHeight = node.data.sourceHeight || 1024
-      const outpaintInsets = outpaintPreset === 'free'
-        ? (node.data.outpaintInsets || defaultOutpaintInsets(sourceWidth, sourceHeight))
-        : outpaintInsetsForPreset(sourceWidth, sourceHeight, outpaintPreset)
-      const target = outpaintTargetSize(sourceWidth, sourceHeight, outpaintInsets)
-      updateNodeData(nodeId, {
-        outpaintInsets,
-        outpaintPreset,
-        size: nearestAspectRatioOption(target.width, target.height).size,
-        imageUrl: undefined,
-        status: 'idle',
-      })
-    },
-    [nodes, updateNodeData],
-  )
-
-  const resetOutpaintPrompt = useCallback(
-    (nodeId: string) => {
-      updateNodeData(nodeId, { prompt: defaultOutpaintPrompt })
-      setToast('已恢复通用扩图提示词。')
-    },
-    [updateNodeData],
-  )
-
-  const createReferenceOutput = useCallback(
-    async (
-      sourceNode: WorkflowNode,
-      dropPosition: XYPosition,
-      initialData: Partial<WorkflowNodeData> = {},
-    ) => {
-      const versions = versionsByNode.get(sourceNode.id)
-      const outputSize = versions?.items[versions.outputIndex]?.size || sourceNode.data.size || apiConfig.size || defaultApiConfig.size
-      const imageNodeId = id('image')
-      const createdAt = new Date().toLocaleString('zh-CN')
-      const releasedY = dropPosition.y - 180
-      const sourcePosition = getAbsoluteNodePosition(sourceNode, nodes)
-      const position = {
-        x: sourcePosition.x + Math.max(380, getWorkflowNodeSize(sourceNode).width + 50),
-        y: Math.min(Math.max(releasedY, sourcePosition.y - 40), sourcePosition.y + 120),
-      }
-      const imageNode: WorkflowNode = {
-        id: imageNodeId,
-        type: 'workflow',
-        position,
-        data: {
-          kind: 'image',
-          title: 'AI 生成图像',
-          status: 'idle',
-          model: apiConfig.model,
-          imageSize: apiConfig.imageSize,
-          lightDirection: { ...defaultLightDirection },
-          size: outputSize,
-          createdAt,
-          ...initialData,
-        },
-      }
-
-      setNodes((current) => [...current, imageNode])
-      setEdges((current) => [
-        ...current,
-        {
-          id: id('edge'),
-          source: sourceNode.id,
-          sourceHandle: 'output',
-          target: imageNodeId,
-          targetHandle: `${imageInputHandlePrefix}1`,
-        },
-      ])
-      setSelectedNodeId(imageNodeId)
-      markDirty()
-      window.setTimeout(() => {
-        void flowInstance?.fitView({
-          nodes: [{ id: sourceNode.id }, { id: imageNodeId }],
-          padding: 0.22,
-          maxZoom: 0.95,
-          duration: 180,
-        })
-      }, 0)
-      setToast(`已创建 ${outputSize} 生成框，请填写提示词后点击生成。`)
-    },
-    [apiConfig, flowInstance, markDirty, nodes, setEdges, setNodes, versionsByNode],
-  )
-
   const openLightDirectionEditor = useCallback(
     (nodeId: string) => {
       const node = nodes.find((item) => item.id === nodeId)
@@ -4378,13 +3916,14 @@ export default function App() {
       try {
         setToast('正在准备元素编辑画布…')
         const sourceImageUrl = await imageAsDataUrl(sourceNode.data.imageUrl)
-        setElementEditSession({ nodeId, sourceImageUrl })
+        const { mode, model } = nodeImageConfig(apiConfig, sourceNode.data)
+        setElementEditSession({ nodeId, sourceImageUrl, provider: mode, modelId: model })
         setToast('可使用智能标记、框选或手绘选择需要修改的元素。')
       } catch (reason) {
         setToast(reason instanceof Error ? reason.message : '元素编辑画布打开失败')
       }
     },
-    [nodes],
+    [apiConfig, nodes],
   )
 
   const openMultiAngleFromNode = useCallback(
@@ -4495,13 +4034,22 @@ export default function App() {
 
   useEffect(() => {
     const ids = new Set(nodes.map(node => node.id))
+    for (const [nodeId, controller] of activeOutpaints.current) {
+      if (!ids.has(nodeId)) { controller.abort(); activeOutpaints.current.delete(nodeId) }
+    }
     for (const [nodeId, controller] of activeLayerRunsRef.current) {
       if (!ids.has(nodeId)) { controller.abort(); activeLayerRunsRef.current.delete(nodeId) }
     }
   }, [nodes])
   useEffect(() => {
+    const outpaints = activeOutpaints.current
     const active = activeLayerRunsRef.current
-    return () => { for (const controller of active.values()) controller.abort(); active.clear() }
+    return () => {
+      for (const runs of [active, outpaints]) {
+        for (const controller of runs.values()) controller.abort()
+        runs.clear()
+      }
+    }
   }, [])
 
   async function finishLayerSplit(nodeId: string, job: LayerSplitJob) {
@@ -4569,6 +4117,23 @@ export default function App() {
     markDirty()
   }
 
+  function layerFillOptions(node: WorkflowNode): LayerFillOptions {
+    const effective = nodeImageConfig(apiConfig, node.data)
+    const mart = nodeImageConfig(apiConfig, { kind: 'image', imageProvider: 'apimart' })
+    const initial = node.data.layerDocument?.lastFill ?? (effective.mode === 'mock'
+      ? { provider: 'fal' as const, model: 'gpt-image-2.5-flare' }
+      : { provider: effective.mode, model: effective.model })
+    return {
+      initial,
+      services: [
+        { value: 'apimart', label: 'API Mart', ready: Boolean(mart.apiKey.trim()), models: referenceEditModels('apimart') },
+        { value: 'fal', label: 'fal', ready: falConfigReady(falConfig), models: referenceEditModels('fal') },
+      ],
+      apiMart: { endpoint: mart.endpoint, apiKey: mart.apiKey },
+      ratioFor: (width, height) => nearestAspectRatioOption(width, height).value,
+    }
+  }
+
   function saveFineLayerDraft(draft?: FineLayerDraft) {
     const nodeId = layerSplitSession?.nodeId
     setNodes(current => current.map(node => node.id === nodeId ? { ...node, data: { ...node.data, fineLayerDraft: draft } } : node))
@@ -4585,7 +4150,7 @@ export default function App() {
     const resultNode: WorkflowNode = {
       id: nodeId, type: 'workflow', selected: true,
       position: findImageResultPosition(source, nodes, doc, 450),
-      data: { kind: 'image', title: '精细分层结果', model: 'SAM 3 + GPT', status: 'done', sourceImageUrl, imageUrl,
+      data: { kind: 'image', title: '精细分层结果', model: doc.lastFill?.model ?? '精细分层', imageProvider: doc.lastFill?.provider, status: 'done', sourceImageUrl, imageUrl,
         layerDocument: doc, sourceWidth: doc.width, sourceHeight: doc.height, size: `${doc.width}x${doc.height}`,
         sourceName: source.data.sourceName || source.data.title, createdAt: new Date().toLocaleString('zh-CN') },
     }
@@ -4636,16 +4201,8 @@ export default function App() {
       const createdAt = new Date().toLocaleString('zh-CN')
       const versions = versionsByNode.get(sourceNode.id)
       const outputSize = versions?.items[versions.outputIndex]?.size || sourceNode.data.size || apiConfig.size || defaultApiConfig.size
-      const imageModel = apiConfig.mode === 'apimart'
-        ? findApiMartModel(sourceNode.data.kind === 'image' ? sourceNode.data.model || apiConfig.model : apiConfig.model)
-        : null
-      const selectedModel = imageModel?.id || apiConfig.model
-      const imageSize = imageModel
-        ? (sourceNode.data.imageSize && imageModel.resolutions.includes(sourceNode.data.imageSize)
-            ? sourceNode.data.imageSize
-            : imageModel.defaultResolution)
-        : apiConfig.imageSize
-      const configForNode = { ...apiConfig, model: selectedModel, imageSize, size: outputSize }
+      const configForNode = { ...nodeImageConfig(apiConfig, sourceNode.data), size: outputSize }
+      const { model: selectedModel, imageSize } = configForNode
       const adjustedPrompt = promptWithLightDirection(relightGenerationPrompt, lightDirection)
       const outputPosition = findImageResultPosition(sourceNode, nodes, parseImageSize(outputSize), 480)
       const outputNode: WorkflowNode = {
@@ -4656,6 +4213,7 @@ export default function App() {
         data: {
           kind: 'image',
           title: '灯光调整图像',
+          imageProvider: imageProviderForMode(configForNode.mode),
           prompt: relightGenerationPrompt,
           generationPrompt: relightGenerationPrompt,
           status: 'generating',
@@ -4741,7 +4299,7 @@ export default function App() {
   )
 
   const createInputNodeFromTarget = useCallback(
-    (targetNode: WorkflowNode, targetHandleId: string | null, dropPosition: XYPosition) => {
+    (targetNode: WorkflowNode, targetHandleId: string | null, dropPosition: XYPosition, transferStartedAt?: number) => {
       const createsReference = isImageInputHandle(targetHandleId)
       const createsReferenceVideo = isVideoInputHandle(targetHandleId)
       if (!createsReference && !createsReferenceVideo) return
@@ -4779,12 +4337,13 @@ export default function App() {
               createdAt,
             },
       }
-      const edge: Edge = {
+      const edge: CanvasEdge = {
         id: id('edge'),
         source: inputNodeId,
         sourceHandle: 'output',
         target: targetNode.id,
         targetHandle: targetHandleId,
+        transferStartedAt,
       }
 
       setNodes((current) => [
@@ -4804,53 +4363,69 @@ export default function App() {
   )
 
   const handleConnectStart = useCallback<OnConnectStart>((_, params) => {
+    setContextMenu(null)
     connectingFromNodeIdRef.current = params.handleType === 'source' ? params.nodeId : null
+    wireDragStartedAt.current = performance.now()
   }, [])
 
   const handleConnectEnd = useCallback<OnConnectEnd>(
     (event, connectionState) => {
       const fromHandle = connectionState.fromHandle
       const fromNodeId = connectionState.fromNode?.id ?? fromHandle?.nodeId
-      const sourceId = connectionState.fromNode?.id ?? connectionState.fromHandle?.nodeId ?? connectingFromNodeIdRef.current
+      const sourceId = fromNodeId ?? connectingFromNodeIdRef.current
+      const startedAt = wireDragStartedAt.current
+      wireDragStartedAt.current = null
       connectingFromNodeIdRef.current = null
       if (connectionState.toNode) return
 
       const clientPosition = getClientPosition(event)
       if (!clientPosition || !flowInstance) return
-
-      const dropPosition = flowInstance.screenToFlowPosition(clientPosition, {
-        snapToGrid: true,
-        snapGrid: [24, 24],
-      })
+      if (!document.elementFromPoint(clientPosition.x, clientPosition.y)?.matches('.react-flow__pane')) return
 
       if (fromHandle?.type === 'target') {
         const targetNode = nodes.find((node) => node.id === fromNodeId)
-        if (targetNode) createInputNodeFromTarget(targetNode, fromHandle.id ?? null, dropPosition)
+        const dropPosition = flowInstance.screenToFlowPosition(clientPosition, { snapToGrid: true, snapGrid: [24, 24] })
+        if (targetNode) createInputNodeFromTarget(targetNode, fromHandle.id ?? null, dropPosition, settleWireDrag(startedAt))
         return
       }
 
       const sourceNode = nodes.find((node) => node.id === sourceId)
-      if (!sourceNode) return
-      if (sourceNode.data.kind === 'reference') {
-        void createReferenceOutput(sourceNode, dropPosition)
+      if (!sourceNode || !connectionState.from || sourceNode.data.kind === 'group' || sourceNode.data.kind === 'prompt') return
+      if (sourceNode.data.kind === 'outpaint' && !sourceNode.data.imageUrl) {
+        setToast('请先完成扩图，再从右侧拖出连线。')
+        return
       }
-      if (sourceNode.data.kind === 'image') {
-        void createReferenceOutput(sourceNode, dropPosition)
-      }
-      if (sourceNode.data.kind === 'outpaint') {
-        if (!sourceNode.data.imageUrl) {
-          setToast('请先完成扩图，再从右侧拖出生成图像框。')
-          return
-        }
-        void createReferenceOutput(sourceNode, dropPosition)
-      }
+      setContextMenu(canvasMenuAt(clientPosition, flowInstance.screenToFlowPosition(clientPosition), {
+        sourceId: sourceNode.id, from: connectionState.from, startedAt,
+      }))
     },
-    [createInputNodeFromTarget, createReferenceOutput, flowInstance, nodes],
+    [createInputNodeFromTarget, flowInstance, nodes],
   )
 
   const closeContextMenu = useCallback(() => {
     setContextMenu(null)
   }, [])
+
+  useEffect(() => {
+    if (!contextMenu) return
+    if (contextMenu.wire) {
+      document.querySelector<HTMLButtonElement>('.canvas-context-menu button:enabled')?.focus({ preventScroll: true })
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Element) || !event.target.closest('.canvas-context-menu')) closeContextMenu()
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') closeContextMenu()
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('resize', closeContextMenu)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', closeContextMenu)
+    }
+  }, [contextMenu, closeContextMenu])
 
   const handlePaneContextMenu = useCallback(
     (event: MouseEvent | ReactMouseEvent) => {
@@ -4861,10 +4436,6 @@ export default function App() {
       if (target?.closest('.workflow-node-shell, .workflow-node, .workflow-group, .react-flow__controls')) return
 
       const clientPosition = { x: event.clientX, y: event.clientY }
-      const menuPosition = {
-        x: Math.min(clientPosition.x, window.innerWidth - 210),
-        y: Math.min(clientPosition.y, window.innerHeight - 256),
-      }
       const flowPosition =
         flowInstance?.screenToFlowPosition(clientPosition, {
           snapToGrid: true,
@@ -4872,11 +4443,7 @@ export default function App() {
         }) ?? clientPosition
 
       setSelectedNodeId(null)
-      setContextMenu({
-        x: Math.max(8, menuPosition.x),
-        y: Math.max(8, menuPosition.y),
-        flowPosition,
-      })
+      setContextMenu(canvasMenuAt(clientPosition, flowPosition))
     },
     [flowInstance],
   )
@@ -5050,8 +4617,14 @@ export default function App() {
     const videoModel = node.data.kind === 'video'
       ? findApiMartVideoModel(node.data.model || apiConfig.videoModel)
       : null
+    const imageConfig = node.data.kind === 'image' ? nodeImageConfig(apiConfig, node.data) : apiConfig
+    const nodeModels = providerImageModels(imageConfig.mode)
+    const imageModel = nodeModels?.find(model => model.id === imageConfig.model)
+    const imageInputLimit = imageConfig.mode === 'fal' && node.data.kind === 'image'
+      ? Math.max(imageModel?.maxReferenceImages ?? 1, ...connectedImageIndexes)
+      : videoModel?.maxReferenceImages
     const imageInputSlots = usesOrderedImageSlots
-      ? referenceInputSlots(connectedImageIndexes, imageInputHandlePrefix, node.data.layerSplitJob || node.data.layerDocument || node.data.upscaleJob ? 1 : videoModel?.maxReferenceImages)
+      ? referenceInputSlots(connectedImageIndexes, imageInputHandlePrefix, node.data.layerSplitJob || node.data.layerDocument || node.data.upscaleJob ? 1 : imageInputLimit)
       : [{ id: 'image', index: 1, connected: connectedImageIndexes.has(1) }]
     const connectedVideoIndexes = new Set(
       videoInputEdges.map((edge, index) => videoInputHandleIndex(edge.targetHandle) ?? index + 1),
@@ -5065,20 +4638,20 @@ export default function App() {
       ...node,
       data: {
         ...node.data,
-        apiMode: apiConfig.mode,
+        apiMode: imageConfig.mode,
         generationPanelOpen: selectedNodeId === node.id,
         referenceSizeInputUrl: node.data.followReferenceSize ? referenceSizeInputUrl(node.id, nodes, incomingEdges) : undefined,
         onEnsureGenerationPanelVisible: ensureGenerationPanelVisible,
-        generationModelOptions: node.data.kind === 'video' ? apiMartVideoModels : imageGenerationModelOptions,
-        imageResolutionOptions: apiConfig.mode === 'apimart' ? findApiMartModel(node.data.model || apiConfig.model).resolutions : apiConfig.mode === 'change2pro' && change2ProSupportsImageSize(apiConfig.model) ? change2ProImageSizes : [],
+        generationModelOptions: node.data.kind === 'video' ? apiMartVideoModels : nodeModels ?? imageGenerationModelOptions,
+        imageResolutionOptions: imageModel?.resolutions ?? [],
         model: node.data.upscaleJob ? node.data.model : node.data.kind === 'video'
           ? (node.data.model || apiConfig.videoModel)
           : node.data.kind === 'image'
-            ? (apiConfig.mode === 'apimart' ? node.data.model || apiConfig.model : apiConfig.model)
-            : (node.data.kind === 'repaint' || node.data.kind === 'outpaint')
+            ? imageConfig.model
+            : node.data.kind === 'repaint'
             ? apiConfig.model
             : node.data.model,
-        imageSize: node.data.kind === 'image' ? (apiConfig.mode === 'apimart' ? node.data.imageSize || apiConfig.imageSize : apiConfig.imageSize) : node.data.imageSize,
+        imageSize: node.data.kind === 'image' ? imageConfig.imageSize : node.data.imageSize,
         imageInputConnected: imageInputEdges.length > 0,
         imageInputSlots,
         videoInputConnected: videoInputEdges.length > 0,
@@ -5101,8 +4674,9 @@ export default function App() {
         onReplaceImage: replaceReferenceImage,
         onReplaceVideo: (nodeId: string, file: File) => void replaceReferenceVideo(nodeId, file),
         onGenerate: (nodeId: string) => void generateFromNode(nodeId),
-        onChangeImageModel: apiConfig.mode === 'apimart' ? changeNodeImageModel : (_nodeId: string, model: string) => updateApiConfig({ model }),
-        onChangeImageSize: apiConfig.mode === 'apimart' ? changeNodeImageSize : (_nodeId: string, imageSize: ImageResolutionTier) => updateApiConfig({ imageSize }),
+        onChangeImageProvider: changeNodeImageProvider,
+        onChangeImageModel: nodeModels ? changeNodeImageModel : (_nodeId: string, model: string) => updateApiConfig({ model }),
+        onChangeImageSize: nodeModels ? changeNodeImageSize : (_nodeId: string, imageSize: ImageResolutionTier) => updateApiConfig({ imageSize }),
         onChangeVideoModel: changeNodeVideoModel,
         onChangeSize: changeNodeSize,
         onChangeVideoResolution: changeNodeVideoResolution,
@@ -5112,10 +4686,7 @@ export default function App() {
         onEditSketch: (nodeId: string) => {
           const source = nodes.find(node => node.id === nodeId)
           if (source?.data.sketch) {
-            const document = source.data.sketch
-            setSketchSession({ nodeId, document: apiConfig.mode === 'apimart' && document.model === 'gpt-image-2.6'
-              ? { ...document, model: findApiMartModel(document.model).id }
-              : document })
+            setSketchSession({ nodeId, document: source.data.sketch })
           }
         },
         onOpenElementEdit: (nodeId: string) => void openElementEditFromNode(nodeId),
@@ -5125,9 +4696,7 @@ export default function App() {
         onOpenReversePrompt: setReversePromptTarget,
         onChangePrompt: changeNodePrompt,
         onLocatePromptMention: locatePromptMention,
-        onChangeOutpaintInsets: changeNodeOutpaintInsets,
-        onApplyOutpaintPreset: applyNodeOutpaintPreset,
-        onResetOutpaintPrompt: resetOutpaintPrompt,
+        onOpenOutpaint: (nodeId: string, url?: string) => void openOutpaint(nodeId, url),
         onUsePrompt: useNodePrompt,
         onRenameGroup: openRenameGroupDialog,
       },
@@ -5140,7 +4709,7 @@ export default function App() {
         ...edge,
         type: 'disconnectible',
         animated: false, // Older project files enabled React Flow's dashed animation.
-        data: { ...edge.data, onDisconnect: disconnectEdge },
+        data: { ...edge.data, onDisconnect: disconnectEdge, playOnConnect: !edge.restored, transferStartedAt: edge.transferStartedAt },
         markerEnd: { type: MarkerType.ArrowClosed },
       })),
     [disconnectEdge, edges],
@@ -5189,16 +4758,10 @@ export default function App() {
       setToast('请先将参考图连接到 Image 1，再使用 Reference Size。')
       return
     }
-    let outputSize = node.data.size || apiConfig.size || defaultApiConfig.size
-    const imageModel = apiConfig.mode === 'apimart'
-      ? findApiMartModel(node.data.model || apiConfig.model)
-      : null
-    const selectedModel = imageModel?.id || apiConfig.model
-    const imageSize = imageModel
-      ? (node.data.imageSize && imageModel.resolutions.includes(node.data.imageSize)
-          ? node.data.imageSize
-          : imageModel.defaultResolution)
-      : apiConfig.imageSize
+    const config = nodeImageConfig(apiConfig, node.data)
+    let outputSize = node.data.size || config.size || defaultApiConfig.size
+    const { model: selectedModel, imageSize } = config
+    const imageModel = providerImageModels(config.mode)?.find(option => option.id === selectedModel)
     if (imageModel && referenceImageUrls.length > imageModel.maxReferenceImages) {
       const message = `${imageModel.label}${imageModel.id === 'midjourney-v8.2' ? ' 在本网站' : ''}最多支持 ${imageModel.maxReferenceImages} 张参考图。`
       updateNodeData(nodeId, { status: 'error', error: message })
@@ -5219,7 +4782,7 @@ export default function App() {
       setToast(message)
       return
     }
-    const configForNode = { ...apiConfig, model: selectedModel, imageSize, size: outputSize }
+    const configForNode = { ...config, size: outputSize }
     const createdAt = new Date().toLocaleString('zh-CN')
 
     setIsGenerating(true)
@@ -5277,7 +4840,7 @@ export default function App() {
       ])
       const referenceSummary = referenceImageUrls.length > 1 ? `，已按 Image 1–${referenceImageUrls.length} 顺序读取参考图` : ''
       setToast(
-        apiConfig.mode === 'mock'
+        config.mode === 'mock'
           ? `已在图像框内生成 ${outputSize} 模拟图${referenceSummary}。`
           : `已在图像框内生成 ${outputSize} 图像${referenceSummary}。`,
       )
@@ -5496,7 +5059,7 @@ export default function App() {
     node: WorkflowNode,
     sourceImageUrl: string,
     operations: ElementEditOperation[],
-    sourceSize?: string,
+    configForNode: ApiConfig,
   ) {
     const nodeId = node.id
     const validOperations = operations.filter((operation) => operation.maskUrl && operation.prompt.trim())
@@ -5505,11 +5068,8 @@ export default function App() {
       return
     }
 
-    const requestSize = node.data.elementEditRequestSize || sourceSize || node.data.size || apiConfig.size || defaultApiConfig.size
-    const outputSize = node.data.sourceWidth && node.data.sourceHeight
-      ? `${node.data.sourceWidth}x${node.data.sourceHeight}`
-      : node.data.size || sourceSize || apiConfig.size || defaultApiConfig.size
-    const configForNode = { ...apiConfig, size: requestSize }
+    const requestSize = configForNode.size
+    const outputSize = node.data.size || requestSize
     const createdAt = new Date().toLocaleString('zh-CN')
     const summaryPrompt = validOperations.map((operation) => `${operation.label}：${operation.prompt.trim()}`).join('\n')
 
@@ -5520,7 +5080,7 @@ export default function App() {
       prompt: summaryPrompt,
       elementEditOperations: validOperations,
       elementEditRequestSize: requestSize,
-      model: apiConfig.model,
+      model: configForNode.model,
       size: outputSize,
     })
 
@@ -5547,14 +5107,14 @@ export default function App() {
         prompt: summaryPrompt,
         elementEditOperations: validOperations,
         elementEditRequestSize: requestSize,
-        model: apiConfig.model,
+        model: configForNode.model,
         size: outputSize,
       })
       setHistory((current) => [
         {
           id: nodeId,
           prompt: summaryPrompt,
-          model: apiConfig.model,
+          model: configForNode.model,
           size: outputSize,
           createdAt,
           imageUrl: workingImageUrl,
@@ -5563,7 +5123,7 @@ export default function App() {
         ...current,
       ])
       setToast(
-        apiConfig.mode === 'mock'
+        configForNode.mode === 'mock'
           ? `已按 ${validOperations.length} 处局部描述生成模拟结果，结果已写入新图片节点。`
           : `已按 ${validOperations.length} 处局部描述完成元素编辑，结果已写入新图片节点。`,
       )
@@ -5574,7 +5134,7 @@ export default function App() {
         {
           id: nodeId,
           prompt: summaryPrompt,
-          model: apiConfig.model,
+          model: configForNode.model,
           size: outputSize,
           createdAt,
           status: '失败',
@@ -5587,11 +5147,28 @@ export default function App() {
     }
   }
 
+  function changeElementEditProvider(value: string) {
+    if (!isApiMode(value)) return
+    setElementEditSession(session => {
+      if (!session) return session
+      const models = referenceEditModels(value)
+      const modelId = models.find(model => model.id === session.modelId)?.id ?? models[0]?.id ?? ''
+      return { ...session, provider: value, modelId }
+    })
+  }
+
   async function submitElementEdit(result: ElementEditResult) {
     const session = elementEditSession
     if (!session) return
     const sourceNode = nodes.find((item) => item.id === session.nodeId)
     if (!sourceNode?.data.imageUrl) throw new Error('原图已不在画布中，请重新打开元素编辑。')
+    const { provider, modelId } = session
+    if (!referenceEditModels(provider).some(model => model.id === modelId)) throw new Error('请选择该 API 支持的生图模型。')
+    const config = nodeImageConfig(provider === 'mock' ? defaultApiConfig : apiConfig, {
+      kind: 'image', imageProvider: imageProviderForMode(provider), model: modelId, imageSize: sourceNode.data.imageSize,
+    })
+    if (provider === 'apimart' && !config.apiKey.trim()) throw new Error('请先在顶部 API 设置中填写 API Mart Key。')
+    if (provider === 'fal' && !falConfigReady(falConfig)) throw new Error('请先在顶部 API 设置的 fal 专项服务中配置可用密钥。')
 
     const sourceWidth = Math.max(1, Math.round(result.sourceWidth))
     const sourceHeight = Math.max(1, Math.round(result.sourceHeight))
@@ -5611,6 +5188,7 @@ export default function App() {
       data: {
         kind: 'image',
         title: '元素编辑结果',
+        imageProvider: imageProviderForMode(config.mode),
         prompt: result.prompt,
         sourceImageUrl: sourceNode.data.imageUrl,
         maskUrl: result.maskUrl,
@@ -5619,8 +5197,8 @@ export default function App() {
         sourceWidth,
         sourceHeight,
         status: 'generating',
-        model: apiConfig.model,
-        imageSize: apiConfig.imageSize,
+        model: config.model,
+        imageSize: config.imageSize,
         lightDirection: { ...defaultLightDirection },
         size: outputSize,
         createdAt,
@@ -5650,7 +5228,7 @@ export default function App() {
         duration: 180,
       })
     }, 0)
-    void executeElementEditGeneration(resultNode, sourceNode.data.imageUrl, result.operations, requestSize)
+    void executeElementEditGeneration(resultNode, sourceNode.data.imageUrl, result.operations, { ...config, size: requestSize })
   }
 
   async function executeMultiAngleGeneration(
@@ -5661,12 +5239,7 @@ export default function App() {
     const nodeId = node.id
     const outputSize = `${result.sourceWidth}x${result.sourceHeight}`
     const requestSize = nearestAspectRatioOption(result.sourceWidth, result.sourceHeight).size
-    const configForNode = {
-      ...apiConfig,
-      model: node.data.model || apiConfig.model,
-      imageSize: node.data.imageSize || apiConfig.imageSize,
-      size: requestSize,
-    }
+    const configForNode = { ...nodeImageConfig(apiConfig, node.data), size: requestSize }
     const createdAt = new Date().toLocaleString('zh-CN')
 
     setIsGenerating(true)
@@ -5711,7 +5284,7 @@ export default function App() {
         ...current,
       ])
       setToast(
-        apiConfig.mode === 'mock'
+        configForNode.mode === 'mock'
           ? `已生成“${result.presetLabel}”模拟结果，并保持 ${result.sourceWidth} × ${result.sourceHeight}px。`
           : `“${result.presetLabel}”生成完成，并保持 ${result.sourceWidth} × ${result.sourceHeight}px。`,
       )
@@ -5742,17 +5315,17 @@ export default function App() {
     if (!sourceNode?.data.imageUrl) throw new Error('原图已不在画布中，请重新打开多角度编辑器。')
 
     const outputSize = `${result.sourceWidth}x${result.sourceHeight}`
-    const chosenModel = imageGenerationModelOptions.find((model) => model.id === result.modelId)
+    const config = nodeImageConfig(apiConfig, sourceNode.data)
+    const providerModels = providerImageModels(config.mode)
+    const chosenModel = (providerModels ?? imageGenerationModelOptions).find(model => model.id === result.modelId)
     if (!chosenModel) throw new Error('所选生图模型已不可用，请重新选择。')
-    const imageModel = apiConfig.mode === 'apimart'
-      ? findApiMartModel(chosenModel.id)
-      : null
+    const imageModel = providerModels?.find(model => model.id === chosenModel.id)
     const selectedModel = imageModel?.id || chosenModel.id
     const imageSize = imageModel
       ? (sourceNode.data.imageSize && imageModel.resolutions.includes(sourceNode.data.imageSize)
           ? sourceNode.data.imageSize
           : imageModel.defaultResolution)
-      : apiConfig.imageSize
+      : config.imageSize
     const resultNodeId = id('multi-angle-result')
     const resultNode: WorkflowNode = {
       id: resultNodeId,
@@ -5762,6 +5335,7 @@ export default function App() {
       data: {
         kind: 'image',
         title: '多角度结果',
+        imageProvider: imageProviderForMode(config.mode),
         prompt: result.prompt,
         generationPrompt: result.prompt,
         sourceImageUrl: sourceNode.data.imageUrl,
@@ -5806,138 +5380,228 @@ export default function App() {
     void executeMultiAngleGeneration(resultNode, session.sourceImageUrl, result)
   }
 
-  async function generateOutpaintInNode(nodeId: string) {
-    const project = generationProjectRef.current
-    const node = nodes.find((item) => item.id === nodeId)
-    if (!node || node.data.kind !== 'outpaint') return
-
-    const sourceNodes = edges
-      .filter((edge) => edge.target === nodeId)
-      .map((edge) => nodes.find((item) => item.id === edge.source))
-      .filter((item): item is WorkflowNode => Boolean(item))
-    const imageSourceNode = sourceNodes.find((item) => item.data.kind !== 'prompt' && item.data.imageUrl)
-    const sourceImageUrl = imageSourceNode?.data.imageUrl || node.data.sourceImageUrl
-    let sourceWidth = node.data.sourceWidth || 1024
-    let sourceHeight = node.data.sourceHeight || 1024
-    let outpaintInsets = node.data.outpaintInsets || defaultOutpaintInsets(sourceWidth, sourceHeight)
-    const trimmed = node.data.prompt?.trim() || defaultOutpaintPrompt
-
-    if (!sourceImageUrl) {
-      updateNodeData(nodeId, { status: 'error', error: '请先连接一张需要扩展的图像到 Image 输入。' })
-      return
-    }
-    if (imageSourceNode?.data.imageUrl && imageSourceNode.data.imageUrl !== node.data.sourceImageUrl) {
-      try {
-        const sourceImage = await loadCanvasImage(await imageAsDataUrl(imageSourceNode.data.imageUrl))
-        if (project !== generationProjectRef.current) return
-        const sourceSize = fitSourceForOutpaint(sourceImage.naturalWidth, sourceImage.naturalHeight)
-        sourceWidth = sourceSize.width
-        sourceHeight = sourceSize.height
-        const outpaintPreset = node.data.outpaintPreset || 'free'
-        outpaintInsets = outpaintPreset === 'free'
-          ? defaultOutpaintInsets(sourceWidth, sourceHeight)
-          : outpaintInsetsForPreset(sourceWidth, sourceHeight, outpaintPreset)
-        updateNodeData(nodeId, {
-          sourceImageUrl,
-          sourceWidth,
-          sourceHeight,
-          outpaintInsets,
-          imageUrl: undefined,
-          status: 'idle',
-          error: undefined,
-        })
-      } catch {
-        if (project !== generationProjectRef.current) return
-        updateNodeData(nodeId, { status: 'error', error: '无法读取连接图片的尺寸，请重新连接图片。' })
-        return
+  async function restoreOutpaints(owner?: WorkflowNode, existing?: WorkflowNode) {
+    const project = generationProjectRef.current, sequence = ++outpaintOpening.current
+    const saved = await readPendingOutpaints().catch(() => [] as PendingOutpaint[])
+    if (project !== generationProjectRef.current || sequence !== outpaintOpening.current) return true
+    const records = owner ? saved.filter(r => existing ? r.nodeId === existing.id : r.ownerId === owner.id).slice(0, 1) : saved
+    if (!records.length) { refreshOutpaints(); return false }
+    const added: WorkflowNode[] = [], links: Edge[] = [], owners = new Map<string, WorkflowNode>()
+    const lastVersions: GenerationRecord[] = []
+    for (const record of records) {
+      const d = record.settings
+      let source = owner || (record.ownerId && owners.get(record.ownerId))
+      if (!source) {
+        source = { id: id('ref'), type: 'workflow', position: { x: 0, y: added.length * 260 },
+          data: { kind: 'reference', title: record.sourceName || '扩图原图', imageUrl: record.sourceUrl, status: 'done', createdAt: record.createdAt } }
+        added.push(source)
+        if (record.ownerId) owners.set(record.ownerId, source)
       }
+      const size = outpaintTargetSize(record.source.width, record.source.height, d.insets)
+      const nodeId = existing?.id || ([...nodes, ...added].some(n => n.id === record.nodeId) ? id('outpaint') : record.nodeId)
+      const recovered: WorkflowNode = {
+        id: nodeId, type: 'workflow', position: existing?.position || findImageResultPosition(source, [...nodes, ...added], size, 430),
+        data: { ...existing?.data, kind: 'outpaint', title: 'AI 扩图', status: 'idle', error: '已找回任务，点击续查获取结果。',
+          createdAt: record.createdAt, model: record.job.model, prompt: d.prompt, size: size.width + 'x' + size.height,
+          imageUrl: existing?.data.imageUrl || record.lastImageUrl, sourceImageUrl: record.sourceUrl,
+          sourceWidth: record.source.width, sourceHeight: record.source.height, outpaintProvider: record.job.provider,
+          outpaintInsets: d.insets, outpaintPreset: d.preset, outpaintJob: record.job, outpaintCommittedInsets: record.committedInsets,
+          outpaintSide: d.side, outpaintBaseImageUrl: d.side ? record.lastImageUrl : undefined },
+      }
+      added.push(recovered)
+      if (record.lastImageUrl && record.lastVersion) lastVersions.push({ ...record.lastVersion, id: nodeId, imageUrl: record.lastImageUrl, status: '成功' })
+      if (!existing) links.push({ id: id('edge'), source: source.id, sourceHandle: 'output', target: nodeId, targetHandle: 'image' })
     }
-    const target = outpaintTargetSize(sourceWidth, sourceHeight, outpaintInsets)
-    if (target.width > OUTPAINT_MAX_DIMENSION || target.height > OUTPAINT_MAX_DIMENSION) {
-      updateNodeData(nodeId, { status: 'error', error: '扩图后的最长边不能超过 4096px。' })
+    setNodes(current => [...current.filter(n => n.id !== existing?.id), ...added])
+    setHistory(current => [...lastVersions.filter(v => !current.some(r => r.id === v.id && r.imageUrl === v.imageUrl)), ...current])
+    setEdges(current => [...current, ...links])
+    setSelectedNodeId(added[added.length - 1].id)
+    markDirty()
+    if (!owner) requestAnimationFrame(() => void flowInstance?.fitView({ padding: .15, maxZoom: 1, duration: 180 }))
+    return true
+  }
+
+  async function openOutpaint(nodeId: string, viewedUrl?: string) {
+    const node = nodes.find(item => item.id === nodeId)
+    if (!node) return
+    const isResult = node.data.kind === 'outpaint'
+    const linked = edges.filter(edge => isResult ? edge.target === nodeId : edge.source === nodeId)
+      .map(edge => nodes.find(item => item.id === (isResult ? edge.source : edge.target)))
+    const owner = isResult ? linked.find(item => item?.data.kind !== 'prompt') : node
+    const outputs = linked.filter(item => item?.data.kind === 'outpaint')
+    const result = isResult ? node : outputs.find(item => item?.data.sourceImageUrl === viewedUrl) ?? outputs[0]
+    if (result && activeOutpaints.current.has(result.id)) { setToast('扩图任务正在进行中。'); return }
+    if (result && (result.data.outpaintJob || result.data.outpaintGeneratedUrl)) {
+      setSelectedNodeId(result.id)
+      void finishOutpaint(result)
       return
     }
-    if (!outpaintInsets.top && !outpaintInsets.right && !outpaintInsets.bottom && !outpaintInsets.left) {
-      updateNodeData(nodeId, { status: 'error', error: '请拖动外框，至少增加一个方向的扩展区域。' })
-      return
-    }
-
-    const ratioOption = nearestAspectRatioOption(target.width, target.height)
-    const outputSize = ratioOption.size
-    const configForNode = { ...apiConfig, size: outputSize }
-    const generationPrompt = outpaintGenerationPrompt(trimmed, sourceWidth, sourceHeight, outpaintInsets)
-    const createdAt = new Date().toLocaleString('zh-CN')
-
-    setIsGenerating(true)
-    updateNodeData(nodeId, {
-      status: 'generating',
-      error: undefined,
-      prompt: trimmed,
-      sourceImageUrl,
-      model: apiConfig.model,
-      size: outputSize,
-    })
-
+    if (pendingOutpaints && owner && await restoreOutpaints(owner, result)) return
+    const url = isResult ? node.data.sourceImageUrl || owner?.data.imageUrl : viewedUrl || node.data.imageUrl
+    if (!url) { setToast('请先连接或上传需要扩展的原图。'); return }
+    const sequence = ++outpaintOpening.current
+    const project = generationProjectRef.current
     try {
-      const prepared = await prepareOutpaintInputs(sourceImageUrl, sourceWidth, sourceHeight, outpaintInsets)
-      if (project !== generationProjectRef.current) return
-      const generatedImageUrl = await requestGeneratedImage(
-        generationPrompt,
-        configForNode,
-        [prepared.referenceImageUrl],
-        prepared.maskUrl,
-      )
-      const imageUrl = await compositeOutpaintResult(
-        sourceImageUrl,
-        generatedImageUrl,
-        sourceWidth,
-        sourceHeight,
-        outpaintInsets,
-      )
-      if (project !== generationProjectRef.current) return
-      updateNodeData(nodeId, {
-        imageUrl,
-        sourceImageUrl,
-        status: 'done',
-        error: undefined,
-        model: apiConfig.model,
-        size: outputSize,
-      })
-      setHistory((current) => [
-        {
-          id: nodeId,
-          prompt: trimmed,
-          model: apiConfig.model,
-          size: `${target.width}x${target.height}`,
-          createdAt,
-          imageUrl,
-          status: '成功',
-        },
-        ...includeCurrentResults(current, [node]),
-      ])
-      setToast(
-        apiConfig.mode === 'mock'
-          ? `已生成 ${target.width} × ${target.height}px 扩图模拟结果，原图区域已保护。`
-          : `扩图完成：${target.width} × ${target.height}px，原图区域已保护。`,
-      )
+      const image = await readOutpaintRaster(url)
+      if (project !== generationProjectRef.current || sequence !== outpaintOpening.current) return
+      const source = rasterSize(image)
+      const saved = result?.data
+      const sameSource = url === saved?.sourceImageUrl && source.width === saved.sourceWidth && source.height === saved.sourceHeight
+      const savedInsets = url === saved?.sourceImageUrl ? restoreInsets(saved.outpaintInsets, { width: saved.sourceWidth || 0, height: saved.sourceHeight || 0 }, source) : undefined
+      const storedProvider = saved?.outpaintProvider
+      const provider = storedProvider && (storedProvider === apiConfig.mode || storedProvider === 'apimart' || storedProvider === 'fal')
+        ? storedProvider : (owner?.data.imageProvider || apiConfig.mode)
+      const native = provider === 'apimart' || provider === 'fal'
+      const initial: OutpaintSettings = {
+        provider, model: native ? (saved?.model === 'gpt-image-2.6-sunburst' ? saved.model : flareModel) : apiConfig.model,
+        insets: savedInsets || defaultOutpaintInsets(source.width, source.height),
+        preset: savedInsets ? saved?.outpaintPreset || 'free' : 'free', prompt: saved?.prompt || '',
+      }
+      setOutpaintSession({ ownerId: owner?.id || nodeId, resultId: result?.id, sourceUrl: url, previewUrl: image.src, source, initial,
+        previous: sameSource && saved.imageUrl && saved.outpaintCommittedInsets
+          ? { url: saved.imageUrl, insets: saved.outpaintCommittedInsets } : undefined })
     } catch (error) {
-      if (project !== generationProjectRef.current) return
-      const message = error instanceof Error ? error.message : '扩图生成失败'
-      updateNodeData(nodeId, { status: 'error', error: message })
-      setHistory((current) => [
-        {
-          id: nodeId,
-          prompt: trimmed,
-          model: apiConfig.model,
-          size: `${target.width}x${target.height}`,
-          createdAt,
-          status: '失败',
-        },
-        ...current,
-      ])
-      setToast(message)
+      if (project === generationProjectRef.current) setToast(error instanceof Error ? error.message : '无法读取扩图原图。')
+    }
+  }
+
+  function outpaintConfig(provider: OutpaintProvider, model: string) {
+    return provider === 'apimart' || provider === 'fal'
+      ? nodeImageConfig(apiConfig, { kind: 'image', imageProvider: provider, model })
+      : defaultApiConfig
+  }
+
+  function runOutpaintFromStudio(settings: OutpaintSettings): string | undefined {
+    const session = outpaintSession
+    if (!session || startedOutpaintSession.current === session) return
+    const owner = nodes.find(node => node.id === session.ownerId)
+    const existing = session.resultId ? nodes.find(node => node.id === session.resultId) : undefined
+    if (!owner || (session.resultId && !existing)) return '画布节点已移除，请重新选择原图。'
+    const config = outpaintConfig(settings.provider, settings.model)
+    if (settings.provider !== config.mode) return '生成服务已切换，请重新打开扩图。'
+    if (config.mode === 'fal' && !falConfigReady(falConfig)) return '请先在顶部 API 设置的 fal 专项服务中配置密钥。'
+    if (config.mode !== 'mock' && config.mode !== 'fal' && !config.apiKey.trim()) return '请先在顶部 API 设置中配置所选服务的密钥。'
+    const invalid = geometryError(session.source, settings.insets)
+    if (invalid) return invalid
+    if (settings.side && (!session.previous || session.previous.url !== existing?.data.imageUrl)) return '当前输出版本已变更，请重新打开扩图。'
+    const target = outpaintTargetSize(session.source.width, session.source.height, settings.insets)
+    const nodeId = existing?.id || id('outpaint')
+    if (activeOutpaints.current.has(nodeId) || existing?.data.outpaintJob || existing?.data.outpaintGeneratedUrl) return '请先取回当前任务。'
+    startedOutpaintSession.current = session
+    const patch: Partial<WorkflowNodeData> = {
+      sourceImageUrl: session.sourceUrl, sourceWidth: session.source.width, sourceHeight: session.source.height,
+      sourceName: owner.data.sourceName || owner.data.title,
+      outpaintInsets: settings.insets, outpaintPreset: settings.preset, outpaintProvider: settings.provider,
+      outpaintSide: settings.side, outpaintBaseImageUrl: settings.side ? session.previous?.url : undefined,
+      outpaintCommittedInsets: session.previous?.insets,
+      model: settings.model, prompt: settings.prompt, status: 'generating', error: undefined,
+      ...(!existing?.data.imageUrl && { size: String(target.width) + 'x' + target.height }),
+    }
+    const result: WorkflowNode = existing ? { ...existing, data: { ...existing.data, ...patch } } : {
+      id: nodeId, type: 'workflow', position: findImageResultPosition(owner, nodes, target, 420),
+      data: { kind: 'outpaint', title: 'AI 扩图', status: 'generating', createdAt: new Date().toLocaleString('zh-CN'), ...patch },
+    }
+    if (existing) {
+      setHistory(current => includeCurrentResults(current, [existing]))
+      updateNodeData(existing.id, patch)
+    } else {
+      setNodes(current => [...current.map(node => ({ ...node, selected: false })), { ...result, selected: true }])
+      setEdges(current => [...current, { id: id('edge'), source: owner.id, sourceHandle: 'output', target: nodeId, targetHandle: 'image' }])
+    }
+    setSelectedNodeId(nodeId)
+    setOutpaintSession(null)
+    markDirty()
+    void finishOutpaint(result, session.previewUrl, owner.id)
+  }
+
+  async function finishOutpaint(node: WorkflowNode, previewUrl?: string, ownerId?: string) {
+    if (activeOutpaints.current.has(node.id)) return
+    const controller = new AbortController(), signal = controller.signal
+    activeOutpaints.current.set(node.id, controller)
+    const data = node.data
+    let job = data.outpaintJob, generatedUrl = job ? undefined : data.outpaintGeneratedUrl
+    let submitting = false
+    try {
+      if (!data.sourceImageUrl || !data.outpaintInsets) throw new Error('扩图缺少原图或范围。')
+      const provider = job?.provider || data.outpaintProvider || apiConfig.mode
+      const model = job?.model || data.model || flareModel
+      const config = outpaintConfig(provider, model)
+      const settings = { provider, model, side: job?.side || data.outpaintSide, prompt: data.prompt || '', insets: data.outpaintInsets, preset: data.outpaintPreset || 'free' }
+      updateNodeData(node.id, { status: 'generating', error: undefined })
+      const [source, previous] = await Promise.all([readOutpaintRaster(previewUrl || data.sourceImageUrl, signal),
+        settings.side && data.outpaintBaseImageUrl ? readOutpaintRaster(data.outpaintBaseImageUrl, signal) : undefined])
+      signal.throwIfAborted()
+      const pixels = rasterSize(source)
+      if (pixels.width !== data.sourceWidth || pixels.height !== data.sourceHeight) throw new Error('原图尺寸已改变，请重新设置扩图范围。')
+      const invalid = geometryError(pixels, settings.insets)
+      if (invalid) throw new Error(invalid)
+      const target = outpaintTargetSize(pixels.width, pixels.height, settings.insets)
+      const storedSize = String(target.width) + 'x' + target.height
+      // An already generated image from a retired provider used a preset-aspect work frame.
+      const previousFrame = generatedUrl && !job && !data.outpaintProvider
+        ? parseImageSize(nearestAspectRatioOption(target.width, target.height).size) : undefined
+      const frame = outpaintWorkFrame(target, previousFrame && previousFrame.width / previousFrame.height)
+      const workConfig = { ...config, size: String(frame.width) + 'x' + frame.height }
+      const prompt = outpaintPrompt(pixels, settings)
+      if (!job && !generatedUrl) {
+        const rect = protectedRect(pixels, settings.insets, settings.side)
+        if (settings.side && (!previous || previous.naturalWidth !== target.width || previous.naturalHeight !== target.height)) throw new Error('请重新选择上一次扩图结果。')
+        const inputs = outpaintInputs(previous || source, rect, settings.side, frame, provider === 'fal')
+        submitting = true
+        if (provider === 'apimart' || provider === 'fal') {
+          const receipt = await submitOutpaint(workConfig, prompt, frame, inputs, signal)
+          signal.throwIfAborted()
+          if (receipt.requestId) {
+            job = { requestId: receipt.requestId, provider, model, side: settings.side }
+            updateNodeData(node.id, { outpaintJob: job })
+            const versions = versionsByNode.get(node.id)
+            const last = versions?.items[versions.outputIndex]
+            await keepOutpaint({ job, nodeId: node.id, ownerId, source: pixels, sourceUrl: source.src,
+              sourceName: data.sourceName, lastImageUrl: previous?.src || data.imageUrl,
+              lastVersion: last && { prompt: last.prompt, model: last.model, size: last.size, createdAt: last.createdAt },
+              committedInsets: data.outpaintCommittedInsets, settings, createdAt: data.createdAt })
+              .then(refreshOutpaints).catch(() => {
+                if (!signal.aborted) setToast('浏览器未能保存恢复记录，可保存项目以保留扩图任务号。')
+              })
+            signal.throwIfAborted()
+          }
+          generatedUrl = receipt.imageUrl
+        } else {
+          generatedUrl = await requestGeneratedImage(prompt, workConfig, [inputs.referenceImageUrl], inputs.maskUrl)
+        }
+        submitting = false
+      }
+      if (!generatedUrl && job) generatedUrl = await collectOutpaint(job, workConfig, signal)
+      signal.throwIfAborted()
+      if (!generatedUrl) throw new Error('服务未返回扩图结果。')
+      updateNodeData(node.id, { outpaintGeneratedUrl: generatedUrl })
+      const generated = await readOutpaintRaster(generatedUrl, signal)
+      signal.throwIfAborted()
+      const output = compositeOutpaint(source, generated, settings.insets, frame, settings.side, previous)
+      const png = output.toDataURL('image/png')
+      output.width = 0
+      if (!png.startsWith('data:image/png;')) throw new Error('浏览器未能编码完整尺寸的 PNG。')
+      const imageUrl = await cacheCanvasImage(png).catch(() => png)
+      signal.throwIfAborted()
+      const createdAt = new Date().toLocaleString('zh-CN')
+      updateNodeData(node.id, { imageUrl, size: storedSize, generationPrompt: prompt, createdAt, model, status: 'done', error: undefined,
+        outpaintJob: undefined, outpaintSide: undefined, outpaintBaseImageUrl: undefined, outpaintGeneratedUrl: undefined,
+        outpaintCommittedInsets: settings.insets })
+      setHistory(current => [{ id: node.id, prompt, model, size: storedSize, createdAt, imageUrl, status: '成功' }, ...current])
+      if (job) void forgetOutpaint(job).then(refreshOutpaints).catch(() => {})
+      setToast((provider === 'mock' ? '模拟扩图完成，' : '扩图完成，') + target.width + ' × ' + target.height + ' px。')
+    } catch (error) {
+      if (signal.aborted) return
+      const terminal = error instanceof FinishedOutpaintError || error instanceof OutpaintGeometryError
+      if (terminal && job) void forgetOutpaint(job).then(refreshOutpaints).catch(() => {})
+      const message = error instanceof Error ? error.message : '扩图失败。'
+      const next = !terminal && (job || generatedUrl) ? ' 点击续查可继续取回同一任务。'
+        : submitting && (error instanceof TypeError || (error instanceof Error && error.name === 'TimeoutError')) ? ' 提交回执未收到，请先在服务商的请求记录中核对。' : ''
+      updateNodeData(node.id, { status: 'error', error: message + next,
+        ...(terminal && { outpaintJob: undefined, outpaintBaseImageUrl: undefined, outpaintSide: undefined, outpaintGeneratedUrl: undefined }) })
+      setToast(message + next)
     } finally {
-      if (project === generationProjectRef.current) setIsGenerating(false)
+      if (activeOutpaints.current.get(node.id) === controller) activeOutpaints.current.delete(node.id)
     }
   }
 
@@ -5953,67 +5617,59 @@ export default function App() {
       return
     }
     if (node?.data.kind === 'outpaint') {
-      void generateOutpaintInNode(node.id)
+      void openOutpaint(node.id)
       return
     }
   }
 
-  function addImageGenerationNodeAt(position: XYPosition) {
+  const menuWire = contextMenu?.wire
+  const menuSource = menuWire && nodes.find(node => node.id === menuWire.sourceId)
+  const menuSourceIsVideo = menuSource?.data.kind === 'video' || menuSource?.data.kind === 'video-reference'
+
+  function addGenerationFromMenu(kind: 'image' | 'video') {
+    if (!contextMenu) return
+    closeContextMenu()
+    if (menuWire && (!menuSource || (menuSourceIsVideo && kind === 'image'))) return
+
+    const versions = menuSource && versionsByNode.get(menuSource.id)
+    const size = versions?.items[versions.outputIndex]?.size || menuSource?.data.size || apiConfig.size || defaultApiConfig.size
+    const configuredVideoModel = findApiMartVideoModel(apiConfig.videoModel)
+    const videoModel = menuSourceIsVideo && !configuredVideoModel.maxReferenceVideos
+      ? findApiMartVideoModel(defaultApiConfig.videoModel)
+      : configuredVideoModel
+    const label = kind === 'image' ? '图像生成' : '视频生成'
     const node: WorkflowNode = {
-      id: id('image'),
+      id: id(kind),
       type: 'workflow',
-      position,
+      position: contextMenu.flowPosition,
+      selected: true,
       data: {
-        kind: 'image',
-        title: 'AI 生成图像',
+        kind,
+        title: kind === 'image' ? 'AI 生成图像' : 'AI 视频生成',
         prompt: '',
         status: 'idle',
-        model: apiConfig.model,
-        imageSize: apiConfig.imageSize,
-        lightDirection: { ...defaultLightDirection },
-        size: apiConfig.size || defaultApiConfig.size,
+        size,
+        ...(kind === 'image'
+          ? { imageProvider: imageProviderForMode(apiConfig.mode), model: apiConfig.model, imageSize: apiConfig.imageSize, lightDirection: { ...defaultLightDirection } }
+          : { model: videoModel.id, videoResolution: videoModel.defaultResolution, videoDuration: videoModel.defaultDuration }),
         createdAt: new Date().toLocaleString('zh-CN'),
       },
     }
-    setNodes((current) => [...current, node])
-    setSelectedNodeId(node.id)
-    markDirty()
-    setToast('已在画布中添加图像生成框。')
-  }
-
-  function addImageGenerationFromMenu() {
-    if (!contextMenu) return
-    addImageGenerationNodeAt(contextMenu.flowPosition)
-    closeContextMenu()
-  }
-
-  function addVideoGenerationNodeAt(position: XYPosition) {
-    const node: WorkflowNode = {
-      id: id('video'),
-      type: 'workflow',
-      position,
-      data: {
-        kind: 'video',
-        title: 'AI 视频生成',
-        prompt: '',
-        status: 'idle',
-        model: apiConfig.videoModel,
-        size: apiConfig.size || defaultApiConfig.size,
-        videoResolution: findApiMartVideoModel(apiConfig.videoModel).defaultResolution,
-        videoDuration: findApiMartVideoModel(apiConfig.videoModel).defaultDuration,
-        createdAt: new Date().toLocaleString('zh-CN'),
-      },
+    if (menuWire && menuSource) {
+      const targetHandle = `${menuSourceIsVideo ? videoInputHandlePrefix : imageInputHandlePrefix}1`
+      pendingInputAnchors.current.set(node.id, { handleId: targetHandle, position: contextMenu.flowPosition })
+      const edge: CanvasEdge = {
+        id: id('edge'), source: menuSource.id, sourceHandle: 'output', target: node.id, targetHandle,
+        transferStartedAt: settleWireDrag(menuWire.startedAt),
+      }
+      setEdges(current => [...current, edge])
     }
-    setNodes((current) => [...current, node])
+    setNodes(current => [...current.map(item => item.selected ? { ...item, selected: false } : item), node])
     setSelectedNodeId(node.id)
     markDirty()
-    setToast('已在画布中添加视频生成框。')
-  }
-
-  function addVideoGenerationFromMenu() {
-    if (!contextMenu) return
-    addVideoGenerationNodeAt(contextMenu.flowPosition)
-    closeContextMenu()
+    setToast(videoModel !== configuredVideoModel
+      ? `已连接参考视频，此生成框使用 ${videoModel.label}。`
+      : menuWire ? `已创建并连接${label}框。` : `已在画布中添加${label}框。`)
   }
 
   function addCanvasStarter(options: {
@@ -6057,6 +5713,7 @@ export default function App() {
         prompt: options.initialPrompt || '',
         status: 'idle',
         model: options.outputKind === 'video' ? apiConfig.videoModel : apiConfig.model,
+        imageProvider: options.outputKind === 'image' ? imageProviderForMode(apiConfig.mode) : undefined,
         imageSize: options.outputKind === 'image' ? apiConfig.imageSize : undefined,
         lightDirection: options.outputKind === 'image' ? { ...defaultLightDirection } : undefined,
         size: apiConfig.size || defaultApiConfig.size,
@@ -6130,14 +5787,14 @@ export default function App() {
       data: {
         kind: 'outpaint',
         title: 'AI 扩图',
-        prompt: defaultOutpaintPrompt,
+        prompt: '',
         sourceWidth,
         sourceHeight,
         outpaintInsets,
         outpaintPreset: 'free',
         status: 'idle',
         model: apiConfig.model,
-        size: nearestAspectRatioOption(target.width, target.height).size,
+        size: `${target.width}x${target.height}`,
         createdAt: new Date().toLocaleString('zh-CN'),
       },
     }
@@ -6288,6 +5945,8 @@ export default function App() {
       await saveModel3DScenes(project.model3DScenes)
     }
     setProjectName(project.projectName)
+    closeContextMenu()
+    pendingInputAnchors.current.clear()
     generationProjectRef.current++
     setIsGenerating(false)
     for (const controller of activeUpscaleRunsRef.current.values()) controller.abort()
@@ -6296,10 +5955,14 @@ export default function App() {
     setResultPreview(null)
     setVersionDeletion(null)
     setVersionChoices(new Map())
+    for (const controller of activeOutpaints.current.values()) controller.abort()
+    activeOutpaints.current.clear()
+    outpaintOpening.current++
+    setOutpaintSession(null)
     setUpscaleSession(null)
     setUpscaleProgress({})
     setNodes(project.nodes)
-    setEdges(project.edges)
+    setEdges(project.edges.map(edge => ({ ...edge, restored: true })))
     setHistory(project.history)
     setSelectedNodeId(null)
     setDirty(false)
@@ -6458,7 +6121,7 @@ export default function App() {
     const ignoreClipboardEvent = (event: ClipboardEvent) => {
       const target = event.target instanceof Element ? event.target : null
       return event.defaultPrevented || Boolean(target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) ||
-        Boolean(showSettings || showModelStudio || sketchSession || elementEditSession || multiAngleSession || layerSplitSession || upscaleSession || reversePromptTarget || resultPreview || versionDeletion || groupDialog || lightDirectionNodeId)
+        Boolean(showSettings || showModelStudio || sketchSession || elementEditSession || multiAngleSession || layerSplitSession || upscaleSession || outpaintSession || reversePromptTarget || resultPreview || versionDeletion || groupDialog || lightDirectionNodeId)
     }
     const handleCopyMedia = (event: ClipboardEvent) => {
       if (ignoreClipboardEvent(event) || window.getSelection()?.toString()) return
@@ -6546,6 +6209,7 @@ export default function App() {
     multiAngleSession,
     layerSplitSession,
     upscaleSession,
+    outpaintSession,
     reversePromptTarget,
     nodes.length,
     setNodes,
@@ -6560,12 +6224,11 @@ export default function App() {
     setShowModelStudio(true)
   }
 
-  const sketchModels: SketchModelOption[] = apiConfig.mode === 'apimart'
-    ? apiMartModels
-    : [{ id: apiConfig.model, label: apiConfig.mode === 'mock' ? '本地模拟（不调用 API）' : apiModelDisplayName(apiConfig.model), resolutions: [apiConfig.mode === 'mock' ? '1K' : apiConfig.imageSize] }]
+  const sketchModels: SketchModelOption[] = providerImageModels(apiConfig.mode)
+    ?? [{ id: apiConfig.model, label: apiConfig.mode === 'mock' ? '本地模拟（不调用 API）' : apiModelDisplayName(apiConfig.model), resolutions: [apiConfig.mode === 'mock' ? '1K' : apiConfig.imageSize] }]
 
   async function saveSketchToCanvas(result: { document: SketchDocument; imageUrl: string }, generate: boolean) {
-    if (generate && apiConfig.mode !== 'mock' && !apiConfig.apiKey.trim()) throw new Error('请先在 API 设置中填写密钥。')
+    if (generate && apiConfig.mode !== 'mock' && !generationApiReady) throw new Error('请先在 API 设置中填写当前服务商的密钥。')
     // Persist image assets locally; the editable elements remain structured project data.
     const imageUrl = await cacheCanvasImage(result.imageUrl)
     const sketch: SketchDocument = {
@@ -6599,7 +6262,7 @@ export default function App() {
     const extras: WorkflowNode[] = []
     if (generate) {
       const outputPosition = findFreeWorkflowNodePosition({ x: position.x + 500, y: position.y + 50 }, outputNodeSize, [...baseNodes, referenceFootprint])
-      extras.push({ id: outputId, type: 'workflow', position: outputPosition, selected: true, data: { kind: 'image', title: '手绘生成图像', model: sketch.model, imageSize: sketch.imageSize, size, prompt: generationPrompt, generationPrompt, status: 'generating', createdAt } })
+      extras.push({ id: outputId, type: 'workflow', position: outputPosition, selected: true, data: { kind: 'image', title: '手绘生成图像', imageProvider: imageProviderForMode(config.mode), model: sketch.model, imageSize: sketch.imageSize, size, prompt: generationPrompt, generationPrompt, status: 'generating', createdAt } })
     }
     setNodes(current => [...current.filter(node => node.id !== sourceId).map(node => ({ ...node, selected: false })), reference, ...extras])
     if (generate) setEdges(current => [...current, {
@@ -6795,93 +6458,14 @@ export default function App() {
   }
 
   function updateApiConfig(patch: Partial<ApiConfig>) {
-    setApiConfig((current) => {
-      const requestedMode = patch.mode
-      let next: ApiConfig
-
-      if (requestedMode && requestedMode !== current.mode) {
-        if (current.mode !== 'mock') {
-          window.localStorage.setItem(apiProfileStorageKey(current.mode), JSON.stringify(current))
-        }
-        if (current.mode === 'change2pro') {
-          writeStoredChange2ProFamilyProfile(
-            current.change2ProFamily || change2ProFamilyFromModel(current.model),
-            current,
-          )
-        }
-        const storedProfile = readStoredApiProfile(requestedMode)
-        next = {
-          ...defaultApiConfig,
-          ...apiModePreset(requestedMode),
-          ...storedProfile,
-          ...patch,
-          mode: requestedMode,
-        }
-      } else {
-        next = { ...current, ...patch }
-      }
-
-      if (next.mode === 'change2pro') {
-        next = {
-          ...next,
-          change2ProFamily: next.change2ProFamily || change2ProFamilyFromModel(next.model),
-        }
-      }
-      if (next.mode === 'apimart') {
-        const model = findApiMartModel(next.model)
-        const videoModel = findApiMartVideoModel(next.videoModel)
-        const requestedDuration = Number(next.videoDuration)
-        next = {
-          ...next,
-          endpoint: next.endpoint || apiMartApiConfig.endpoint || '',
-          model: model.id,
-          imageSize: model.resolutions.includes(next.imageSize) ? next.imageSize : model.defaultResolution,
-          videoModel: videoModel.id,
-          videoResolution: videoModel.resolutions.includes(next.videoResolution)
-            ? next.videoResolution
-            : videoModel.defaultResolution,
-          videoDuration: Number.isFinite(requestedDuration)
-            ? Math.min(videoModel.maxDuration, Math.max(videoModel.minDuration, Math.round(requestedDuration)))
-            : videoModel.defaultDuration,
-        }
-      }
-
+    setApiConfig(current => {
+      const mode = patch.mode ?? current.mode
+      const switching = mode !== current.mode
+      if (switching && current.mode !== 'mock') window.localStorage.setItem(apiProfileStorageKey(current.mode), JSON.stringify(current))
+      const previous = switching ? readStoredApiProfile(mode) : current
+      const next = normalizeApiConfig(mode, { ...previous, ...patch })
       window.localStorage.setItem(API_STORAGE_KEY, JSON.stringify(next))
-      if (next.mode !== 'mock') {
-        window.localStorage.setItem(apiProfileStorageKey(next.mode), JSON.stringify(next))
-      }
-      if (next.mode === 'change2pro') {
-        writeStoredChange2ProFamilyProfile(next.change2ProFamily || change2ProFamilyFromModel(next.model), next)
-      }
-      return next
-    })
-  }
-
-  function switchChange2ProFamily(family: Change2ProApiFamily) {
-    setChange2ProModels([])
-    setChange2ProModelStatus('idle')
-    setChange2ProModelMessage(`已切换到 ${family === 'image2' ? 'Image 2.5' : 'Nano Banana'} API 配置。`)
-
-    setApiConfig((current) => {
-      const currentFamily = current.change2ProFamily || change2ProFamilyFromModel(current.model)
-      if (currentFamily === family) return current
-
-      writeStoredChange2ProFamilyProfile(currentFamily, current)
-      const storedProfile = readStoredChange2ProFamilyProfile(family)
-      const next: ApiConfig = {
-        ...current,
-        mode: 'change2pro',
-        endpoint: 'https://api.change2pro.com/v1/images/generations',
-        apiKey: '',
-        model: change2ProDefaultModel(family),
-        imageSize: '1K',
-        ...storedProfile,
-        change2ProFamily: family,
-      }
-
-      window.localStorage.setItem(API_STORAGE_KEY, JSON.stringify(next))
-      window.localStorage.setItem(apiProfileStorageKey('change2pro'), JSON.stringify(next))
-      writeStoredChange2ProFamilyProfile(family, next)
+      if (mode !== 'mock') window.localStorage.setItem(apiProfileStorageKey(mode), JSON.stringify(next))
       return next
     })
   }
@@ -6911,6 +6495,7 @@ export default function App() {
   const multiAngleNode = multiAngleSession
     ? nodes.find((node) => node.id === multiAngleSession.nodeId) ?? null
     : null
+  const multiAngleConfig = nodeImageConfig(apiConfig, multiAngleNode?.data)
   const layerSplitNode = layerSplitSession ? nodes.find(node => node.id === layerSplitSession.nodeId) : null
   const upscaleNode = upscaleSession ? nodes.find(node => node.id === upscaleSession.nodeId) : null
   const reverseNode = reversePromptTarget && nodes.find(node => node.id === reversePromptTarget.nodeId)
@@ -6972,14 +6557,14 @@ export default function App() {
             {isProjectSaving ? '保存中' : '保存'}
           </button>
           <button
-            className={`api-status-button ${apiConfig.mode} ${apiConfig.apiKey ? 'configured' : ''}`}
+            className={`api-status-button ${apiConfig.mode} ${generationApiReady ? 'configured' : ''}`}
             type="button"
             onClick={() => openApiSettings('generation')}
             title="API 状态，点击填写 API Key"
           >
             <span className="api-status-dot" />
             <KeyRound size={15} />
-            {apiConfig.mode === 'mock' ? '本地模拟' : apiConfig.apiKey ? 'API 已配置' : '填写 API Key'}
+            {apiConfig.mode === 'mock' ? '本地模拟' : generationApiReady ? 'API 已配置' : '填写 API Key'}
           </button>
           <input
             ref={importInputRef}
@@ -7008,7 +6593,7 @@ export default function App() {
             edges={renderedEdges}
             nodeTypes={workflowNodeTypes}
             edgeTypes={workflowEdgeTypes}
-            connectionLineComponent={WorkflowConnectionLine}
+            connectionLineComponent={renderConnectionLine}
             defaultMarkerColor={null}
             onNodesChange={handleNodesChange}
             onEdgesChange={handleEdgesChange}
@@ -7032,6 +6617,7 @@ export default function App() {
             }}
             onPaneClick={handlePaneClick}
             onPaneContextMenu={handlePaneContextMenu}
+            onMoveStart={closeContextMenu}
             fitView={fitViewOnInit}
             fitViewOptions={{ padding: 0.2, maxZoom: 0.92 }}
             proOptions={{ hideAttribution: true }}
@@ -7045,6 +6631,17 @@ export default function App() {
           >
             <Background color="rgba(255, 255, 255, 0.24)" gap={26} size={1.35} />
             <Controls showInteractive={false} />
+            {contextMenu && menuWire && menuSource && (
+              <ViewportPortal>
+                <svg className="react-flow__connectionline react-flow__connection" width={1} height={1} aria-hidden="true">
+                  <WirePreview
+                    source={{ ...menuWire.from, side: Position.Right, node: flowInstance?.getInternalNode(menuSource.id) }}
+                    target={{ ...contextMenu.flowPosition, side: Position.Left }}
+                    startedAt={menuWire.startedAt ?? undefined}
+                  />
+                </svg>
+              </ViewportPortal>
+            )}
           </ReactFlow>
           {selectedCanvasNodes.length > 0 && !groupDialog && (
             <div className="selection-toolbar" role="toolbar" aria-label="已选节点操作">
@@ -7088,6 +6685,9 @@ export default function App() {
           )}
           {nodes.length === 0 && (
             <div className="canvas-quick-start" role="group" aria-label="快速启动">
+              {pendingOutpaints > 0 && <button className="canvas-quick-start-button" type="button" onClick={() => void restoreOutpaints()}>
+                <RefreshCw size={18}/><span>取回扩图任务（{pendingOutpaints}）</span>
+              </button>}
               <button className="canvas-quick-start-button" type="button" onClick={addReferenceImageStarter}>
                 <ImageIcon size={18} aria-hidden="true" />
                 <span>参考图生成</span>
@@ -7102,32 +6702,39 @@ export default function App() {
               </button>
             </div>
           )}
-          {contextMenu && (
+          {contextMenu && (!menuWire || menuSource) && (
             <div
               className="canvas-context-menu"
               style={{ left: contextMenu.x, top: contextMenu.y }}
-              onContextMenu={(event) => event.preventDefault()}
+              role="group"
+              aria-label={menuWire ? '选择要连接的生成框' : '画布菜单'}
+              onContextMenu={(event) => { event.preventDefault(); event.stopPropagation() }}
             >
-              <button type="button" onClick={uploadReferenceFromMenu}>
-                <UploadCloud size={15} />
-                上传图像
-              </button>
-              <button type="button" onClick={uploadReferenceVideoFromMenu}>
-                <Video size={15} />
-                上传参考视频
-              </button>
-              <button type="button" onClick={addImageGenerationFromMenu}>
+              {!menuWire && <>
+                <button type="button" onClick={uploadReferenceFromMenu}>
+                  <UploadCloud size={15} />
+                  上传图像
+                </button>
+                <button type="button" onClick={uploadReferenceVideoFromMenu}>
+                  <Video size={15} />
+                  上传参考视频
+                </button>
+              </>}
+              <button type="button" onClick={() => addGenerationFromMenu('image')}
+                disabled={menuSourceIsVideo} title={menuSourceIsVideo ? '图像生成需要图片素材' : undefined}>
                 <ImageIcon size={15} />
                 图像生成
               </button>
-              <button type="button" onClick={addVideoGenerationFromMenu}>
+              <button type="button" onClick={() => addGenerationFromMenu('video')}>
                 <Video size={15} />
                 视频生成
               </button>
-              <button type="button" onClick={addOutpaintFromMenu}>
-                <Expand size={15} />
-                AI扩图
-              </button>
+              {!menuWire && (
+                <button type="button" onClick={addOutpaintFromMenu}>
+                  <Expand size={15} />
+                  AI扩图
+                </button>
+              )}
             </div>
           )}
           <div className="canvas-side-tools" role="group" aria-label="画布工具">
@@ -7338,12 +6945,23 @@ export default function App() {
         </div>
       )}
 
+      {outpaintSession && <OutpaintStudio key={outpaintSession.ownerId} session={outpaintSession} currentMode={apiConfig.mode} currentModel={apiConfig.model}
+        onClose={() => setOutpaintSession(null)} onRun={runOutpaintFromStudio}/>}
       {elementEditSession && elementEditNode && (
         <Suspense fallback={<div className="modal-backdrop" role="status">正在加载元素编辑器…</div>}>
           <ElementEditStudio
             sourceImageUrl={elementEditSession.sourceImageUrl}
             sourceName={elementEditNode.data.sourceName || elementEditNode.data.title}
-            modelLabel={apiModelDisplayName(apiConfig.model) || '当前图像模型'}
+            providerSelect={{
+              value: elementEditSession.provider,
+              options: apiModeOptions.filter(({ value }) => value !== 'mock' || apiConfig.mode === 'mock'),
+              onChange: changeElementEditProvider,
+            }}
+            modelSelect={{
+              value: elementEditSession.modelId,
+              options: referenceEditModels(elementEditSession.provider).map(({ id, label }) => ({ value: id, label })),
+              onChange: modelId => setElementEditSession(current => current && { ...current, modelId }),
+            }}
             busy={isGenerating}
             onClose={() => setElementEditSession(null)}
             onGenerate={submitElementEdit}
@@ -7356,11 +6974,8 @@ export default function App() {
           <MultiAngleStudio
             sourceImageUrl={multiAngleSession.sourceImageUrl}
             sourceName={multiAngleNode.data.sourceName || multiAngleNode.data.title}
-            models={imageGenerationModelOptions}
-            initialModelId={apiConfig.mode === 'apimart'
-              ? findApiMartModel(multiAngleNode.data.model || apiConfig.model).id
-              : multiAngleNode.data.model || apiConfig.model}
-            modelsLoading={apiConfig.mode === 'change2pro' && change2ProModelStatus === 'loading'}
+            models={providerImageModels(multiAngleConfig.mode) ?? imageGenerationModelOptions}
+            initialModelId={multiAngleConfig.model}
             busy={isGenerating}
             onClose={() => setMultiAngleSession(null)}
             onGenerate={submitMultiAngle}
@@ -7385,6 +7000,7 @@ export default function App() {
             running={Boolean(layerJobProgress[layerSplitNode.id])}
             progress={layerJobProgress[layerSplitNode.id]}
             error={layerSplitNode.data.error}
+            fill={layerFillOptions(layerSplitNode)}
             fineDraft={layerSplitNode.data.fineLayerDraft}
             onFineDraft={saveFineLayerDraft}
             onCreateFine={createFineLayerResult}
@@ -7393,13 +7009,13 @@ export default function App() {
             onSave={saveLayerSplit}
             onExtract={extractLayerToCanvas}
             onClose={() => setLayerSplitSession(null)}
-            onOpenApiSettings={() => openApiSettings('fal')}
+            onOpenApiSettings={provider => provider === 'apimart' ? openApiSettings('generation', true) : openApiSettings('fal')}
           />
         </Suspense>
       )}
       {sketchSession && (
         <Suspense fallback={<div className="modal-backdrop" role="status">正在加载手绘画板…</div>}>
-          <SketchStudio initialDocument={sketchSession.document} defaultModel={apiConfig.model} defaultResolution={apiConfig.imageSize} models={sketchModels} apiReady={apiConfig.mode === 'mock' || Boolean(apiConfig.apiKey.trim())} onComplete={saveSketchToCanvas} onCancel={() => setSketchSession(null)} />
+          <SketchStudio initialDocument={sketchSession.document} defaultModel={apiConfig.model} defaultResolution={apiConfig.imageSize} models={sketchModels} apiReady={apiConfig.mode === 'mock' || generationApiReady} onComplete={saveSketchToCanvas} onCancel={() => setSketchSession(null)} />
         </Suspense>
       )}
       {showModelStudio && (
@@ -7429,112 +7045,29 @@ export default function App() {
 
       {showSettings && (
         <ApiSettingsDialog tab={settingsTab} onTabChange={setSettingsTab} onClose={() => setShowSettings(false)}>
-          {settingsTab === 'fal' ? <FalSettings onSaved={() => setShowSettings(false)} /> : <>
+          {settingsTab === 'fal' ? <FalSettings onSaved={() => setShowSettings(false)} /> : martKeyDraft !== null ? (
+            <form onSubmit={event => {
+              event.preventDefault()
+              const config = normalizeApiConfig('apimart', { ...readStoredApiProfile('apimart'), apiKey: martKeyDraft.trim() })
+              window.localStorage.setItem(apiProfileStorageKey('apimart'), JSON.stringify(config))
+              setShowSettings(false)
+            }}>
+              <div className="settings-grid"><label className="field wide">
+                <span>API Mart API Key</span>
+                <input type="password" autoComplete="off" value={martKeyDraft} onChange={event => setMartKeyDraft(event.target.value)} />
+              </label></div>
+              <div className="modal-foot"><p>密钥保存在当前浏览器，供 API Mart 节点和编辑工具共用。</p><button type="submit">保存并返回</button></div>
+            </form>
+          ) : <>
             <div className="settings-grid">
               <div className="field">
                 <span>模式</span>
                 <ApiModeSelect value={apiConfig.mode} onChange={(mode) => updateApiConfig({ mode })} />
               </div>
-              {(apiConfig.mode === 'grsai' || apiConfig.mode === 'change2pro') && (
-                <div className="field">
-                  <span>模型</span>
-                {apiConfig.mode === 'grsai' ? (
-                  <select aria-label="模型" value={apiConfig.model} onChange={(event) => updateApiConfig({ model: event.target.value })}>
-                    {grsAiModelGroups.map((group) => (
-                      <optgroup key={group.label} label={group.label}>
-                        {group.models.map((model) => (
-                          <option key={grsAiModelSelectionValue(model)} value={grsAiModelSelectionValue(model)}>
-                            {model.label}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
-                ) : apiConfig.mode === 'change2pro' ? (
-                  <>
-                    <div className="change2pro-family-picker" role="group" aria-label="选择模型 API">
-                      <button
-                        className={(apiConfig.change2ProFamily || change2ProFamilyFromModel(apiConfig.model)) === 'image2' ? 'active' : ''}
-                        type="button"
-                        aria-pressed={(apiConfig.change2ProFamily || change2ProFamilyFromModel(apiConfig.model)) === 'image2'}
-                        onClick={() => switchChange2ProFamily('image2')}
-                      >
-                        <strong>Image 2.5</strong>
-                        <small>独立 API</small>
-                      </button>
-                      <button
-                        className={(apiConfig.change2ProFamily || change2ProFamilyFromModel(apiConfig.model)) === 'nanoBanana' ? 'active' : ''}
-                        type="button"
-                        aria-pressed={(apiConfig.change2ProFamily || change2ProFamilyFromModel(apiConfig.model)) === 'nanoBanana'}
-                        onClick={() => switchChange2ProFamily('nanoBanana')}
-                      >
-                        <strong>Nano Banana</strong>
-                        <small>独立 API</small>
-                      </button>
-                    </div>
-                    <small className="change2pro-family-help">
-                      切换模型系列时会自动载入对应的 API 配置、API Key、模型与清晰度。
-                    </small>
-                    <div className="change2pro-model-picker">
-                      <select
-                        aria-label="Change2Pro 生图模型"
-                        value={apiConfig.model}
-                        onChange={(event) => updateApiConfig({ model: event.target.value })}
-                        disabled={change2ProModelStatus === 'loading'}
-                      >
-                        {change2ProModels.length > 0 ? (
-                          change2ProModels.map((model) => (
-                            <option key={model.id} value={model.id}>{change2ProModelLabel(model.id)}</option>
-                          ))
-                        ) : (
-                          <option value={apiConfig.model}>
-                            {apiConfig.model ? change2ProModelLabel(apiConfig.model) : '填写 Key 后读取模型'}
-                          </option>
-                        )}
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() => void loadChange2ProModels()}
-                        disabled={!apiConfig.apiKey.trim() || change2ProModelStatus === 'loading'}
-                      >
-                        {change2ProModelStatus === 'loading' && <Loader2 size={13} />}
-                        {change2ProModelStatus === 'loading' ? '读取中' : '读取模型'}
-                      </button>
-                    </div>
-                    <small className={`change2pro-model-message ${change2ProModelStatus}`}>
-                      {change2ProModelMessage || '填写该站 API Key 后自动读取当前分组的生图模型。'}
-                    </small>
-                    {change2ProSupportsImageSize(apiConfig.model) && (
-                      <div className="change2pro-resolution-section">
-                        <div className="change2pro-resolution-head">
-                          <span>输出清晰度</span>
-                          <small>与画布比例组合为实际像素</small>
-                        </div>
-                        <div className="change2pro-resolution-picker" role="group" aria-label="Change2Pro 输出清晰度">
-                          {change2ProImageSizes.map((imageSize) => (
-                            <button
-                              className={apiConfig.imageSize === imageSize ? 'active' : ''}
-                              type="button"
-                              aria-pressed={apiConfig.imageSize === imageSize}
-                              onClick={() => updateApiConfig({ imageSize })}
-                              key={imageSize}
-                            >
-                              {imageSize}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </>
-                ) : null}
-                </div>
-              )}
-              {apiConfig.mode !== 'mock' && (
+              {apiConfig.mode === 'fal' && <div className="field wide"><FalServiceStatus onOpenSettings={() => setSettingsTab('fal')} /></div>}
+              {apiConfig.mode === 'apimart' && (
                 <label className="field wide">
-                  <span>
-                    API Key
-                    {apiConfig.mode === 'change2pro' && ` · ${(apiConfig.change2ProFamily || change2ProFamilyFromModel(apiConfig.model)) === 'image2' ? 'Image 2.5' : 'Nano Banana'}`}
-                  </span>
+                  <span>API Key</span>
                   <input
                     type="password"
                     value={apiConfig.apiKey}

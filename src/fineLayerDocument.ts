@@ -1,12 +1,14 @@
 import { loadLayerImage, validateLayerDocument, type LayerDocument, type RasterLayer } from './layerDocument.ts'
+import { fillFrame, usesNativeFillMask, type FillFrame, type FillProvider, type FillSelection } from './layerFill.ts'
 
-export type FillModel = 'gpt-image-2.5-flare' | 'gpt-image-2.5-sunburst'
 export type MaskPoint = { x: number; y: number; label: 0 | 1 }
 export type MaskBox = { x: number; y: number; width: number; height: number }
 export type FineElement = { id: string; name: string; imageUrl: string; maskUrl: string }
 export type FineTask = {
-  requestId: string
-  model: 'sam3' | FillModel
+  requestId?: string
+  provider?: FillProvider
+  model: string
+  frame?: FillFrame
   kind: 'segment' | 'background' | 'layer'
   imageUrl: string
   maskUrl?: string
@@ -20,7 +22,8 @@ export type FineLayerDraft = {
   name: string
   prompt: string
   fillPrompt: string
-  model: FillModel
+  provider?: FillProvider
+  model: string
   points: MaskPoint[]
   box?: MaskBox
   maskUrl?: string
@@ -28,8 +31,8 @@ export type FineLayerDraft = {
   pending?: FineTask
   resultDocument?: LayerDocument
 }
-export function emptyFineDraft(targetLayerId?: string): FineLayerDraft {
-  return { version: 1, targetLayerId, name: '主体', prompt: '', fillPrompt: '', model: 'gpt-image-2.5-flare', points: [], elements: [] }
+export function emptyFineDraft(targetLayerId?: string, fill: FillSelection = { provider: 'fal', model: 'gpt-image-2.5-flare' }): FineLayerDraft {
+  return { version: 1, targetLayerId, name: '主体', prompt: '', fillPrompt: '', ...fill, points: [], elements: [] }
 }
 export function layerCanvas(width: number, height: number) {
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width * height > 16_777_216) throw new Error('原图最多支持 1600 万像素。')
@@ -64,6 +67,33 @@ export function maskCanvas(mask: Uint8Array, width: number, height: number) {
   ctx.putImageData(pixels, 0, 0)
   return canvas
 }
+export async function prepareFillInputs(source: { url: string; width: number; height: number }, mask: Uint8Array, choice: FillSelection, ratio: string) {
+  const { width, height } = source
+  const binary = maskCanvas(mask, width, height)
+  let imageUrl = source.url, maskImage = binary
+  const native = usesNativeFillMask(choice.provider, choice.model)
+  const autoSize = choice.provider === 'fal' && native
+  const frame = autoSize ? undefined : fillFrame(width, height, ratio)
+  if (frame && (frame.width !== width || frame.height !== height)) {
+    const photo = layerCanvas(frame.width, frame.height)
+    const ctx = photo.getContext('2d')!
+    ctx.drawImage(await loadLayerImage(imageUrl), frame.x, frame.y, frame.contentWidth, frame.contentHeight)
+    imageUrl = photo.toDataURL('image/png')
+    maskImage = layerCanvas(frame.width, frame.height)
+    const maskCtx = maskImage.getContext('2d')!
+    maskCtx.fillStyle = '#000'; maskCtx.fillRect(0, 0, frame.width, frame.height)
+    maskCtx.imageSmoothingEnabled = false
+    maskCtx.drawImage(binary, frame.x, frame.y, frame.contentWidth, frame.contentHeight)
+  }
+  const originalMaskUrl = binary.toDataURL('image/png')
+  if (native && choice.provider === 'apimart') {
+    const ctx = maskImage.getContext('2d')!, pixels = canvasPixels(maskImage)
+    for (let i = 0; i < pixels.data.length; i += 4) pixels.data[i + 3] = 255 - pixels.data[i]
+    ctx.putImageData(pixels, 0, 0)
+  }
+  return { imageUrl, maskUrl: maskImage.toDataURL('image/png'), originalMaskUrl, size: autoSize ? 'auto' : ratio, frame }
+}
+
 export async function unionElementMasks(elements: FineElement[], width: number, height: number) {
   const union = new Uint8Array(width * height)
   for (const element of elements) {
@@ -83,12 +113,18 @@ export async function extractFineElement(sourceUrl: string, maskUrl: string, wid
   ctx.putImageData(pixels, 0, 0)
   return { id: crypto.randomUUID(), name: name.trim().slice(0, 80) || `元素 ${elements.length + 1}`, imageUrl: canvas.toDataURL('image/png'), maskUrl: maskCanvas(mask, width, height).toDataURL('image/png') }
 }
-async function generatedCanvas(url: string, width: number, height: number) {
+async function generatedCanvas(url: string, width: number, height: number, frame?: FillFrame) {
   const image = await loadLayerImage(url)
-  if (Math.abs((image.naturalWidth / image.naturalHeight) / (width / height) - 1) > 0.05) throw new Error('模型输出比例与原图不同，未拉伸或覆盖原图。请重新补全。')
-  return imageCanvas(url, width, height)
+  const aspect = frame ? frame.width / frame.height : width / height
+  if (Math.abs((image.naturalWidth / image.naturalHeight) / aspect - 1) > 0.05) throw new Error('模型输出比例与原图不同，未拉伸或覆盖原图。请重新补全。')
+  const canvas = layerCanvas(width, height), ctx = canvas.getContext('2d')!
+  if (frame) {
+    const sx = image.naturalWidth / frame.width, sy = image.naturalHeight / frame.height
+    ctx.drawImage(image, frame.x * sx, frame.y * sy, frame.contentWidth * sx, frame.contentHeight * sy, 0, 0, width, height)
+  } else ctx.drawImage(image, 0, 0, width, height)
+  return canvas
 }
-export async function createFineDocument(sourceUrl: string, elements: FineElement[], width: number, height: number, filledUrl?: string): Promise<LayerDocument> {
+export async function createFineDocument(sourceUrl: string, elements: FineElement[], width: number, height: number, filledUrl?: string, frame?: FillFrame): Promise<LayerDocument> {
   if (!elements.length) throw new Error('请先提取至少一个元素。')
   const mask = await unionElementMasks(elements, width, height)
   const background = await imageCanvas(sourceUrl, width, height), bgCtx = background.getContext('2d')!, bgPixels = canvasPixels(background)
@@ -97,10 +133,10 @@ export async function createFineDocument(sourceUrl: string, elements: FineElemen
   const asLayer = (name: string, imageUrl: string, id: string = crypto.randomUUID()): RasterLayer => ({ id, name, imageUrl, visible: true, opacity: 1, x: 0, y: 0, width, height })
   const layers: RasterLayer[] = []
   if (filledUrl) {
-    const patch = await generatedCanvas(filledUrl, width, height), ctx = patch.getContext('2d')!, pixels = canvasPixels(patch)
+    const patch = await generatedCanvas(filledUrl, width, height, frame), ctx = patch.getContext('2d')!, pixels = canvasPixels(patch)
     for (let i = 0; i < mask.length; i++) if (!mask[i]) pixels.data[i * 4 + 3] = 0
     ctx.putImageData(pixels, 0, 0)
-    layers.push(asLayer('背景补全 · GPT', patch.toDataURL('image/png')))
+    layers.push(asLayer('背景补全', patch.toDataURL('image/png')))
   }
   layers.push(asLayer('背景 · 原图像素', background.toDataURL('image/png')))
   for (const element of elements) layers.push(asLayer(element.name, element.imageUrl, element.id))
@@ -116,9 +152,9 @@ export async function rasterLayerCanvas(doc: LayerDocument, layerId: string) {
   canvas.getContext('2d')!.drawImage(await loadLayerImage(layer.imageUrl), layer.x, layer.y, layer.width, layer.height)
   return canvas
 }
-export async function patchRasterLayer(doc: LayerDocument, layerId: string, maskUrl: string, generatedUrl: string): Promise<LayerDocument> {
+export async function patchRasterLayer(doc: LayerDocument, layerId: string, maskUrl: string, generatedUrl: string, frame?: FillFrame): Promise<LayerDocument> {
   const canvas = await rasterLayerCanvas(doc, layerId), ctx = canvas.getContext('2d')!, pixels = canvasPixels(canvas)
-  const generated = canvasPixels(await generatedCanvas(generatedUrl, doc.width, doc.height)).data
+  const generated = canvasPixels(await generatedCanvas(generatedUrl, doc.width, doc.height, frame)).data
   const mask = await readMask(maskUrl, doc.width, doc.height)
   if (!mask.some(Boolean)) throw new Error('补全选区为空。')
   // Copy only selected pixels, regardless of what the model changed elsewhere.

@@ -3,8 +3,10 @@ import { BoxSelect, Brush, Check, Eraser, Loader2, MousePointer2, Plus, RotateCc
 import UnifiedRange from './UnifiedRange'
 import GenerationSelect from './GenerationSelect'
 import { loadLayerImage, type LayerDocument } from './layerDocument'
-import { cacheLayerImage, collectFineTask, layerRequest } from './layerSplitClient'
-import { canvasPixels, createFineDocument, emptyFineDraft, extractFineElement, imageCanvas, maskCanvas, patchRasterLayer, rasterLayerCanvas, readMask, unionElementMasks, type FillModel, type FineLayerDraft, type FineTask } from './fineLayerDocument'
+import { cacheLayerImage, collectFineTask, layerRequest, submitFineFill } from './layerSplitClient'
+import { canvasPixels, createFineDocument, emptyFineDraft, extractFineElement, imageCanvas, maskCanvas, patchRasterLayer, rasterLayerCanvas, readMask, prepareFillInputs, unionElementMasks, type FineLayerDraft, type FineTask } from './fineLayerDocument'
+import { imageAsDataUrl } from './imageDownload'
+import type { FillProvider, LayerFillOptions } from './layerFill'
 
 type Tool = 'include' | 'exclude' | 'box' | 'brush' | 'erase'
 type Props = {
@@ -13,18 +15,15 @@ type Props = {
   draft?: FineLayerDraft
   serviceStatus: ReactNode
   ready: boolean
+  fill: LayerFillOptions
+  onOpenApiSettings: (provider: FillProvider) => void
   onDraft: (draft: FineLayerDraft) => void
   onComplete: (doc: LayerDocument) => Promise<void>
   onLockChange: (locked: boolean) => void
   onWorkingChange: (working: boolean) => void
 }
-const fillModels = [
-  { value: 'gpt-image-2.5-flare', label: 'GPT Image 2.5 Flare' },
-  { value: 'gpt-image-2.5-sunburst', label: 'GPT Image 2.5 Sunburst' },
-]
-
 export default function FineLayerEditor(props: Props) {
-  const [draft, setDraftState] = useState(() => props.draft || emptyFineDraft())
+  const [draft, setDraftState] = useState(() => props.draft || emptyFineDraft(undefined, props.fill.initial))
   const draftRef = useRef(draft)
   const [tool, setTool] = useState<Tool>(draft.targetLayerId ? 'brush' : 'include')
   const [brushSize, setBrushSize] = useState(32)
@@ -50,6 +49,20 @@ export default function FineLayerEditor(props: Props) {
   const blocked = working || Boolean(draft.pending || draft.resultDocument)
   const repair = Boolean(draft.targetLayerId)
   const selectedLayer = props.document?.layers.find(layer => layer.id === draft.targetLayerId)
+
+  const service = props.fill.services.find(item => item.value === (draft.provider ?? 'fal')) ?? props.fill.services[0]
+  const selectedModel = service.models.find(item => item.id === draft.model) ?? service.models[0]
+  const pendingReady = draft.pending?.resultImageUrl || (draft.pending?.provider === 'apimart'
+    ? props.fill.services.find(item => item.value === 'apimart')?.ready : props.ready)
+
+  function changeProvider(value: string) {
+    const next = props.fill.services.find(item => item.value === value)
+    if (!next) return
+    const model = next.models.find(item => item.id === selectedModel?.id) ?? next.models[0]
+    if (!model) return
+    setError('')
+    change({ ...draftRef.current, provider: next.value, model: model.id })
+  }
 
   function change(next: FineLayerDraft) {
     draftRef.current = next
@@ -175,7 +188,13 @@ export default function FineLayerEditor(props: Props) {
   }
   async function finish(task: FineTask, signal: AbortSignal) {
     props.onLockChange(false)
-    const imageUrl = task.resultImageUrl || (await collectFineTask({ requestId: task.requestId, model: task.model }, text => { if (aliveRef.current) setProgress(text) }, signal)).imageUrl
+    let imageUrl = task.resultImageUrl
+    if (!imageUrl) {
+      if (!task.requestId) throw new Error('草稿缺少补全结果或任务编号。')
+      const result = await collectFineTask({ requestId: task.requestId, model: task.model, provider: task.provider },
+        text => { if (aliveRef.current) setProgress(text) }, signal, props.fill.apiMart)
+      imageUrl = result.imageUrl
+    }
     signal.throwIfAborted()
     const completed = { ...task, resultImageUrl: imageUrl }
     change({ ...draftRef.current, pending: completed })
@@ -191,10 +210,11 @@ export default function FineLayerEditor(props: Props) {
     setProgress('正在合成原尺寸图层…')
     const currentDocument = props.document || task.document
     if (task.kind === 'layer' && (currentDocument?.width !== task.document?.width || currentDocument?.height !== task.document?.height)) throw new Error('画布尺寸已经改变，未覆盖当前图层。')
+    const pixelsUrl = /^https?:/i.test(imageUrl) ? await imageAsDataUrl(imageUrl, signal) : imageUrl
     const result = task.kind === 'layer'
-      ? await patchRasterLayer(currentDocument!, task.targetLayerId!, task.maskUrl!, imageUrl)
-      : await createFineDocument(task.imageUrl, draftRef.current.elements, source!.width, source!.height, imageUrl)
-    const document = await cacheDocument(result)
+      ? await patchRasterLayer(currentDocument!, task.targetLayerId!, task.maskUrl!, pixelsUrl, task.frame)
+      : await createFineDocument(task.imageUrl, draftRef.current.elements, source!.width, source!.height, pixelsUrl, task.frame)
+    const document = await cacheDocument({ ...result, lastFill: { provider: task.provider ?? 'fal', model: task.model } })
     signal.throwIfAborted()
     change({ ...draftRef.current, pending: undefined, resultDocument: document })
     props.onLockChange(true)
@@ -221,20 +241,23 @@ export default function FineLayerEditor(props: Props) {
     })
   }
   async function submitFill() {
-    if (!source || blocked || !props.ready) return
-    await work('正在提交 GPT 补全…', async signal => {
+    if (!source || blocked || !service.ready || !selectedModel) return
+    await work('正在提交补全任务…', async signal => {
       const snapshot = draftRef.current
       const mask = repair ? await readMask(snapshot.maskUrl!, source.width, source.height) : await unionElementMasks(snapshot.elements, source.width, source.height)
       if (!mask.some(Boolean)) throw new Error('请先选择要补全的区域。')
-      const maskData = maskCanvas(mask, source.width, source.height).toDataURL('image/png')
-      const maskUrl = await cacheLayerImage(maskData), imageUrl = await cacheLayerImage(source.url)
-      const response = await layerRequest<{ requestId: string; model: FillModel }>('edit-submit', {
-        imageUrl: source.url, maskUrl: maskData, model: snapshot.model, task: repair ? 'layer' : 'background', prompt: snapshot.fillPrompt,
-      })
-      const task: FineTask = { ...response, kind: repair ? 'layer' : 'background', imageUrl, maskUrl,
+      const choice = { provider: service.value, model: selectedModel.id }
+      const inputs = await prepareFillInputs(source, mask, choice, props.fill.ratioFor(source.width, source.height))
+      const [maskUrl, imageUrl] = await Promise.all([cacheLayerImage(inputs.originalMaskUrl), cacheLayerImage(source.url)])
+      signal.throwIfAborted()
+      const kind = repair ? 'layer' : 'background'
+      const receipt = await submitFineFill(choice, props.fill.apiMart, {
+        imageUrl: inputs.imageUrl, maskUrl: inputs.maskUrl, size: inputs.size, task: kind, prompt: snapshot.fillPrompt,
+      }, signal)
+      const task: FineTask = { ...choice, requestId: receipt.requestId, resultImageUrl: receipt.imageUrl, kind, imageUrl, maskUrl, frame: inputs.frame,
         ...(repair ? { document: props.document, targetLayerId: snapshot.targetLayerId } : {}),
       }
-      change({ ...snapshot, pending: task })
+      change({ ...snapshot, ...choice, pending: task })
       await finish(task, signal)
     })
   }
@@ -289,23 +312,30 @@ export default function FineLayerEditor(props: Props) {
           {draft.elements.length ? <div className="fine-layer-elements">{draft.elements.map(element => <div key={element.id}><img src={element.imageUrl} alt="" /><span>{element.name}</span><button type="button" aria-label={`移除${element.name}`} disabled={blocked} onClick={() => change({ ...draft, elements: draft.elements.filter(item => item.id !== element.id) })}><Trash2 size={13} /></button></div>)}</div> : <p className="layer-split-help">每个元素直接提取原图像素，可连续添加多个元素。已提取区域不会重复分配。</p>}
         </section>}
         <section>
-          <div className="layer-split-section-title"><strong>{repair ? 'GPT 补全设置' : '③ 补全背景并分层'}</strong></div>
-          <GenerationSelect label="补全模型" menuLabel="GPT 补全模型" value={draft.model} options={fillModels} disabled={blocked} onOpen={() => {}} onChange={value => change({ ...draft, model: value as FillModel })} />
+          <div className="layer-split-section-title"><strong>{repair ? '图层补全设置' : '③ 补全背景并分层'}</strong></div>
+          <div className="fine-fill-field"><span>生图 API</span>
+            <GenerationSelect label="补全生图 API" menuLabel="选择补全服务" value={service.value} options={props.fill.services}
+              disabled={blocked} onChange={changeProvider} /></div>
+          <div className="fine-fill-field"><span>生图模型</span>
+            <GenerationSelect label="补全模型" menuLabel="选择补全模型" value={selectedModel?.id ?? ''} options={service.models.map(({ id, label }) => ({ value: id, label }))}
+              disabled={blocked} onChange={model => { setError(''); change({ ...draftRef.current, provider: service.value, model }) }} /></div>
+          {!service.ready && !draft.resultDocument && <button type="button" className="fine-layer-wide" disabled={working}
+            onClick={() => props.onOpenApiSettings(service.value)}>配置 {service.label} 密钥</button>}
           <label className="layer-split-description">补全描述 <span>可选</span><textarea placeholder={repair ? '例如：补齐左侧瓶身，保持材质、透视和光影一致' : '例如：移除产品后，延续后方建筑与台面的纹理'} maxLength={2000} value={draft.fillPrompt} disabled={blocked} onChange={event => change({ ...draft, fillPrompt: event.target.value })} /></label>
-          <p className="layer-split-help">{repair ? '用框选或画笔圈出缺失 / 需修复部分。GPT 只替换选区像素，应用后可撤销本次补全。' : 'Run 将提交一次 GPT 任务，补出移走元素后的背景；补全内容单独成层。只需抠图时可直接保存。'}</p>
+          <p className="layer-split-help">{repair ? '用框选或画笔圈出缺失 / 需修复部分。补全结果仅应用到选区，应用后可撤销本次补全。' : '点击 Run 补出移走元素后露出的背景。补全内容会保存为独立图层。'}</p>
         </section>
       </aside>
     </div>
     {error && <div className="layer-split-error" role="alert">{error}</div>}
     <footer className="layer-split-foot fine-layer-foot">
-      <span className="layer-split-foot-note" role="status">{working ? <><Loader2 size={13} className="export-spinner" />{progress}</> : draft.pending ? '任务已保存，可继续获取结果；不会重复提交' : notice || (props.ready ? repair ? '画出补全范围，再点击 Run' : '选取元素 → 提取图层 → Run 补全背景' : '手绘提取无需密钥；智能识别和补全需配置 fal')}</span>
+      <span className="layer-split-foot-note" role="status">{working ? <><Loader2 size={13} className="export-spinner" />{progress}</> : draft.pending ? '任务已保存，可继续获取结果；不会重复提交' : notice || (service.ready ? repair ? '画出补全范围，再点击 Run' : '选取元素 → 提取图层 → Run 补全背景' : `请先配置 ${service.label} 的补全密钥，手绘提取可直接使用`)}</span>
       <div>
         {draft.resultDocument ? <button type="button" disabled={working} onClick={() => void work('正在保存…', async () => { await props.onComplete(draft.resultDocument!) })}><Check size={14} />应用已生成结果</button> : draft.pending ? <>
           <button type="button" disabled={working} onClick={() => { change({ ...draftRef.current, pending: undefined }); setError(''); setNotice('已放弃获取此结果；上游任务可能仍会完成并计费。') }}>放弃本次结果</button>
-          <button type="button" disabled={working || !props.ready || !source} onClick={() => void work('正在查询原任务…', async signal => { await finish(draft.pending!, signal) })}>继续获取结果</button>
+          <button type="button" disabled={working || !pendingReady || !source} onClick={() => void work('正在查询原任务…', async signal => { await finish(draft.pending!, signal) })}>继续获取结果</button>
         </> : <>
           {!repair && <button type="button" disabled={blocked || !draft.elements.length || !source} onClick={() => void onlyExtract()}>仅提取到画布</button>}
-          <button type="button" className="layer-split-run" aria-label={repair ? 'GPT 补全当前图层' : 'GPT 补全背景并分层'} title={repair ? '补全当前图层' : '补全背景并创建分层结果'} disabled={blocked || !source || !props.ready || (repair ? !draft.maskUrl : !draft.elements.length)} onClick={() => void submitFill()}>{working ? <Loader2 size={16} className="export-spinner" /> : 'Run'}</button>
+          <button type="button" className="layer-split-run" aria-label={repair ? '补全当前图层' : '补全背景并分层'} title={repair ? '补全当前图层' : '补全背景并创建分层结果'} disabled={blocked || !source || !service.ready || !selectedModel || (repair ? !draft.maskUrl : !draft.elements.length)} onClick={() => void submitFill()}>{working ? <Loader2 size={16} className="export-spinner" /> : 'Run'}</button>
         </>}
       </div>
     </footer>

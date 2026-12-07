@@ -7,6 +7,7 @@ import { useFalConfig } from './useFalConfig'
 import FalServiceStatus from './FalServiceStatus'
 import FineLayerEditor from './FineLayerEditor'
 import { emptyFineDraft, undoLayerFill, type FineLayerDraft } from './fineLayerDocument'
+import type { FillProvider, LayerFillOptions } from './layerFill'
 import './LayerSplitStudio.css'
 
 export type LayerSplitInput = { imageUrl: string; width: number; height: number; numLayers: number; caption: string }
@@ -18,6 +19,7 @@ type Props = {
   running: boolean
   progress?: string
   error?: string
+  fill: LayerFillOptions
   fineDraft?: FineLayerDraft
   onFineDraft?: (draft?: FineLayerDraft) => void
   onCreateFine?: (doc: LayerDocument) => Promise<void>
@@ -26,7 +28,7 @@ type Props = {
   onSave: (doc: LayerDocument) => Promise<void>
   onExtract: (layer: RasterLayer, doc: LayerDocument) => Promise<void>
   onClose: () => void
-  onOpenApiSettings: () => void
+  onOpenApiSettings: (provider: FillProvider) => void
 }
 
 export default function LayerSplitStudio(props: Props) {
@@ -117,7 +119,7 @@ export default function LayerSplitStudio(props: Props) {
       updateFineDraft(undefined); setView('layers')
     }
   }
-  const serviceStatus = <FalServiceStatus onOpenSettings={props.onOpenApiSettings} />
+  const serviceStatus = <FalServiceStatus onOpenSettings={() => props.onOpenApiSettings('fal')} />
   async function run() {
     await perform('提交', async () => {
       if (!ready) throw new Error('请先到顶部 API 设置 → fal 专项服务配置密钥。')
@@ -148,13 +150,14 @@ export default function LayerSplitStudio(props: Props) {
           <button type="button" aria-label="关闭图层拆分" onClick={() => void close()} disabled={Boolean(action) || fineLocked}><X size={20} /></button>
         </header>
         <nav className="layer-split-mode" aria-label="分层方式">
-          <button type="button" aria-pressed={view === 'fine'} disabled={busy || fineWorking} onClick={() => { if (!fineDraft) updateFineDraft(emptyFineDraft()); setView('fine') }}>精细分层 <span>SAM 3 + GPT</span></button>
+          <button type="button" aria-pressed={view === 'fine'} disabled={busy || fineWorking} onClick={() => { if (!fineDraft) updateFineDraft(emptyFineDraft(undefined, props.fill.initial)); setView('fine') }}>精细分层 <span>SAM 3</span></button>
           <button type="button" aria-pressed={view === 'layers'} disabled={fineWorking} onClick={() => setView('layers')}>{doc ? '图层管理 / PSD' : '千问快速分层'}</button>
-          {view === 'fine' && fineDraft?.targetLayerId && !fineWorking && <button type="button" disabled={Boolean(fineDraft.pending || fineDraft.resultDocument)} onClick={() => updateFineDraft(emptyFineDraft())}>重新从原图分层</button>}
+          {view === 'fine' && fineDraft?.targetLayerId && !fineWorking && <button type="button" disabled={Boolean(fineDraft.pending || fineDraft.resultDocument)} onClick={() => updateFineDraft(emptyFineDraft(undefined, props.fill.initial))}>重新从原图分层</button>}
         </nav>
         {view === 'fine' ? <FineLayerEditor
           key={fineDraft?.targetLayerId || 'source'}
           sourceImageUrl={props.sourceImageUrl} document={doc} draft={fineDraft} serviceStatus={serviceStatus} ready={ready}
+          fill={props.fill} onOpenApiSettings={props.onOpenApiSettings}
           onDraft={updateFineDraft} onComplete={completeFine} onLockChange={setFineLocked} onWorkingChange={setFineWorking}
         /> : <>
         <div className="layer-split-body">
@@ -208,7 +211,7 @@ export default function LayerSplitStudio(props: Props) {
                 <label className="layer-split-range-label">不透明度<output>{Math.round(selected.opacity * 100)}%</output></label>
                 <UnifiedRange aria-label="图层不透明度" min={0} max={100} value={Math.round(selected.opacity * 100)} disabled={busy} onValueChange={value => updateLayer({ opacity: value / 100 })} />
                 <button type="button" className="layer-split-extract" disabled={busy} onClick={() => void perform('提取', async () => { await props.onExtract(selected, doc); setNotice(`已将“${selected.name}”添加到画布。`) })}><Plus size={14} />提取此图层到画布</button>
-                <button type="button" className="fine-layer-wide" disabled={busy || Boolean(fineDraft?.pending || fineDraft?.resultDocument)} onClick={() => { updateFineDraft(emptyFineDraft(selected.id)); setView('fine') }}><WandSparkles size={14} />GPT 补全此图层</button>
+                <button type="button" className="fine-layer-wide" disabled={busy || Boolean(fineDraft?.pending || fineDraft?.resultDocument)} onClick={() => { updateFineDraft(emptyFineDraft(selected.id, doc.lastFill ?? props.fill.initial)); setView('fine') }}><WandSparkles size={14} />补全此图层</button>
                 {doc.fillUndo && <button type="button" className="fine-layer-wide" disabled={busy} onClick={() => void perform('撤销补全', async () => { const restored = undoLayerFill(doc); await props.onSave(restored); setDoc(restored); setDirty(false); setNotice('已恢复补全前的图层像素。') })}><RotateCcw size={14} />撤销上次补全</button>}
               </div>}
               {doc.nativeWidth && (doc.nativeWidth !== doc.width || doc.nativeHeight !== doc.height) && <p className="layer-split-help">模型输出 {doc.nativeWidth} × {doc.nativeHeight}，已映射至原图尺寸。PSD 保留画布尺寸，细节取决于模型输出。</p>}

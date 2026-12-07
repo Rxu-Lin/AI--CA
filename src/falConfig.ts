@@ -45,7 +45,7 @@ export function loadFalServerConfig(force = false): Promise<void> {
   if (serverChecked && !force) return Promise.resolve()
   getFalConfig()
   publish({ loading: true })
-  // Both services use the same server FAL_KEY; reuse the existing read-only endpoint.
+  // All fal services use the same server FAL_KEY.
   configRequest = (async () => {
     try {
       const response = await fetch('/api/layers/config', { signal: AbortSignal.timeout(10_000), cache: 'no-store' })

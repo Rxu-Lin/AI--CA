@@ -1,3 +1,16 @@
+export async function imageAsDataUrl(imageUrl: string, signal?: AbortSignal) {
+  if (imageUrl.startsWith('data:image/')) return imageUrl
+  const response = await fetch('/api/images/to-data-url', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ imageUrl }),
+    signal,
+  })
+  const payload = (await response.json().catch(() => null)) as { dataUrl?: string; error?: string } | null
+  if (!response.ok || !payload?.dataUrl) throw new Error(payload?.error || '无法读取图像')
+  return payload.dataUrl
+}
+
 export function isLocalCanvas() {
   return ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
 }

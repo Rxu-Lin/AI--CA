@@ -14,7 +14,7 @@
 .fal-key-links { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .fal-key-links a { color: #ddd; font-size: 11px; text-decoration: none; }
 .fal-key-links button, .fal-settings-note button { padding: 0; border: 0; background: none; color: #aaa; font: inherit; font-size: 11px; cursor: pointer; }
-.fal-service-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.fal-service-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .fal-service-cards > div { padding: 18px 16px; border: var(--glass-frame-width, 1.2px) solid transparent; border-radius: 16px; background: var(--glass-control-fill) padding-box, var(--glass-edge) border-box; box-shadow: var(--glass-control-shadow); }
 .fal-service-cards svg { color: #aaa; margin-bottom: 12px; }
 .fal-service-cards strong { display: block; color: #ddd; font-size: 12px; font-weight: 500; }

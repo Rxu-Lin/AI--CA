@@ -92,7 +92,7 @@ export function nodeResultVersions(node: ResultNode, groups: Map<string, ResultV
   if (!type) return
   let items = groups.get(type + ':' + node.id) ?? []
   const url = type === 'video' ? node.data.videoUrl : node.data.imageUrl
-  // Editing the outpaint region clears its committed result until the next run.
+  // Legacy projects could save an edited region with its committed output cleared.
   const clearedOutpaint = node.data.kind === 'outpaint' && node.data.status === 'idle' && !url
   const saved = (node.data.outputVersion ?? 0) - 1
   let outputIndex = items[saved] && (!url || items[saved].url === url) ? saved : items.length - 1

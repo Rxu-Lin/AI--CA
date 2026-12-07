@@ -3,15 +3,16 @@ import { createHash } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { Plugin, ViteDevServer } from 'vite'
+import { FalQueueError, falKey as providerKey, falQueueRequest, falTaskId as requestId } from './falQueue.ts'
+
+import { falImageEndpoint } from '../src/falImageModels.ts'
+import { fillInstruction, usesNativeFillMask, type ApiMartAccess, type FillProvider } from '../src/layerFill.ts'
+import { falSize } from './falImagePlugin.ts'
 
 // fal's queue endpoint is deliberately fixed: the browser never forwards its key to arbitrary URLs.
-const endpoint = 'https://queue.fal.run/fal-ai/qwen-image-layered'
-const precisionEndpoints = {
-  sam3: 'fal-ai/sam-3/image',
-  'gpt-image-2.5-flare': 'openai/gpt-image-2.5/flare/edit',
-  'gpt-image-2.5-sunburst': 'openai/gpt-image-2.5/sunburst/edit',
-} as const
-type PrecisionModel = keyof typeof precisionEndpoints
+const endpoint = 'fal-ai/qwen-image-layered'
+const samEndpoint = 'fal-ai/sam-3/image'
+type MartFillConfig = ApiMartAccess & { mode: 'apimart'; model: string; size: string }
 const maxImageBytes = 25 * 1024 * 1024
 const assetSession = '00000000-0000-4000-8000-000000000000'
 type Dependencies = {
@@ -20,6 +21,9 @@ type Dependencies = {
   fetchUpstream: (url: string, init?: RequestInit) => Promise<Response>
   loadImageBuffer: (url: string) => Promise<{ buffer: Buffer; mediaType: string }>
   consumeGenerationQuota: (req: IncomingMessage) => boolean
+  imageModels: Record<string, { defaultResolution: string }>
+  submitMart: (config: MartFillConfig, prompt: string, refs: string[], maskUrl?: string) => Promise<{ requestId?: string; imageUrl?: string }>
+  readMart: (config: MartFillConfig, id: string) => Promise<{ status: string; imageUrl?: string; error?: string }>
   cacheDir?: string
 }
 type Json = Record<string, unknown>
@@ -31,20 +35,6 @@ export class LayerSplitError extends Error {
 function record(value: unknown): Json {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new LayerSplitError('分层接口返回了无效数据。', 502)
   return value as Json
-}
-function requestId(value: unknown) {
-  if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{8,160}$/.test(value)) throw new LayerSplitError('分层任务编号无效。')
-  return value
-}
-function providerKey(value: unknown) {
-  const key = (typeof value === 'string' ? value : process.env.FAL_KEY || '').trim().replace(/^(?:Authorization\s*:\s*)?Key\s+/i, '').trim()
-  if (!key) throw new LayerSplitError('请先在顶部 API 设置 → fal 专项服务填写 fal API Key，或在服务器设置 FAL_KEY。', 401)
-  if (key.length > 512 || /[\r\n]/.test(key)) throw new LayerSplitError('fal API Key 格式不正确。')
-  return key
-}
-function safeError(value: unknown, key: string) {
-  const message = typeof value === 'string' ? value : '分层接口请求失败，请检查密钥、账户额度或稍后重试。'
-  return message.split(key).join('[redacted]').slice(0, 500)
 }
 async function boundedBytes(response: Response) {
   if (!response.ok) throw new LayerSplitError(`下载分层图像失败（${response.status}），可继续获取结果。`, 502)
@@ -74,27 +64,15 @@ export function pngDimensions(buffer: Buffer) {
 }
 
 export function createLayerSplitService(deps: Dependencies) {
-  function modelName(value: unknown): PrecisionModel | undefined {
+  function modelName(value: unknown): string | undefined {
     if (value === undefined || value === 'qwen') return undefined
-    if (typeof value !== 'string' || !Object.hasOwn(precisionEndpoints, value)) throw new LayerSplitError('不支持的分层模型。')
-    return value as PrecisionModel
+    if (typeof value !== 'string' || (value !== 'sam3' && !falImageEndpoint(value, true))) throw new LayerSplitError('不支持的分层模型。')
+    return value
   }
-  async function queue(operation: string, key: string, body?: unknown, model?: PrecisionModel) {
-    const modelPath = model ? precisionEndpoints[model] : ''
-    // Queue tracking uses owner/app, without /image or /flare/edit (fal Queue API).
-    const base = model ? `https://queue.fal.run/${operation ? modelPath.split('/').slice(0, 2).join('/') : modelPath}` : endpoint
-    const response = await deps.fetchUpstream(`${base}${operation}`, {
-      method: body === undefined ? 'GET' : 'POST',
-      headers: { Authorization: `Key ${key}`, 'Content-Type': 'application/json' },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      redirect: 'error', signal: AbortSignal.timeout(60_000),
-    })
-    const data = await response.json().catch(() => ({})) as Json
-    if (response.status === 401) throw new LayerSplitError('fal 身份验证失败，请在顶部 API 设置 → fal 专项服务更新密钥。', 401)
-    if (response.status === 403) throw new LayerSplitError('fal 拒绝访问，请在顶部 API 设置 → fal 专项服务检查密钥权限和账户状态。', 403)
-    if (!response.ok) throw new LayerSplitError(safeError(data.detail || data.error, key), response.status)
-    if (data.error) throw new LayerSplitError(safeError(data.error, key), 502)
-    return record(data)
+  async function queue(operation: string, key: string, body?: unknown, model?: string) {
+    const path = !model ? endpoint : model === 'sam3' ? samEndpoint : falImageEndpoint(model, true)
+    if (!path) throw new LayerSplitError('不支持的分层模型。')
+    return falQueueRequest(deps.fetchUpstream, path, key, operation, body)
   }
   async function inputPng(value: unknown, label: string) {
     if (typeof value !== 'string' || !/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(value)) throw new LayerSplitError(`${label}必须为 PNG 图片。`)
@@ -126,24 +104,46 @@ export function createLayerSplitService(deps: Dependencies) {
     }, 'sam3')
     return { requestId: requestId(result.request_id), model: 'sam3' }
   }
-  async function editSubmit(body: Json) {
-    const key = providerKey(body.apiKey)
-    const model = modelName(body.model)
-    if (!model || model === 'sam3') throw new LayerSplitError('请选择 GPT 补全模型。')
+  async function fillInputs(body: Json, provider: FillProvider, model: string) {
     if (body.task !== 'background' && body.task !== 'layer') throw new LayerSplitError('补全任务类型无效。')
-    const image = await inputPng(body.imageUrl, '编辑图像')
-    const mask = await inputPng(body.maskUrl, '选区')
+    const image = await inputPng(body.imageUrl, '编辑图像'), mask = await inputPng(body.maskUrl, '选区')
     if (image.width !== mask.width || image.height !== mask.height) throw new LayerSplitError('选区与原图尺寸必须一致。')
-    const instruction = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 2000) : ''
-    const prompt = body.task === 'background'
-      ? 'Remove the foreground objects inside the white mask and reconstruct the background that was occluded by them. Continue the existing scene, perspective, lighting, texture and shadows naturally. Do not reproduce the removed objects. Preserve all unmasked image content and exact framing. '
-      : 'Complete or repair only the selected part of this isolated image layer, following its existing structure, perspective, material, lighting and style. Keep all unmasked content and exact framing. Maintain transparency outside the object; do not invent a background or a checkerboard pattern. '
+    const native = usesNativeFillMask(provider, model)
+    const instruction = typeof body.prompt === 'string' ? body.prompt : ''
+    return { refs: native ? [image.url] : [image.url, mask.url], maskUrl: native ? mask.url : undefined,
+      prompt: fillInstruction(body.task, instruction, !native) }
+  }
+
+  async function editSubmit(body: Json) {
+    const key = providerKey(body.apiKey), model = modelName(body.model)
+    if (!model || model === 'sam3') throw new LayerSplitError('请选择 fal 支持的补全模型。')
+    const input = await fillInputs(body, 'fal', model)
+    const imageSize = input.maskUrl ? { image_size: 'auto' }
+      : falSize(model, String(body.size || 'auto'), deps.imageModels[model].defaultResolution, true)
     const result = await queue('', key, {
-      image_urls: [image.url], mask_url: mask.url, prompt: prompt + instruction,
-      image_size: 'auto', background: body.task === 'background' ? 'opaque' : 'transparent',
-      output_format: 'png', quality: 'high', num_images: 1, enable_safety_checker: true,
+      image_urls: input.refs, prompt: input.prompt, ...imageSize,
+      ...(input.maskUrl && { mask_url: input.maskUrl, quality: 'high', background: body.task === 'background' ? 'opaque' : 'transparent' }),
+      output_format: 'png', num_images: 1, enable_safety_checker: true,
     }, model)
     return { requestId: requestId(result.request_id), model }
+  }
+
+  function martConfig(body: Json): MartFillConfig {
+    const cfg = body.config as Partial<ApiMartAccess> | undefined
+    if (typeof cfg?.endpoint !== 'string' || !cfg.endpoint.trim() || typeof cfg.apiKey !== 'string' || !cfg.apiKey.trim()) {
+      throw new LayerSplitError('请在顶部 API 设置中配置 API Mart。', 400)
+    }
+    if (typeof body.model !== 'string' || !Object.hasOwn(deps.imageModels, body.model)) throw new LayerSplitError('请选择 API Mart 支持的补全模型。')
+    return { mode: 'apimart', endpoint: cfg.endpoint.trim(), apiKey: cfg.apiKey.trim(), model: body.model, size: String(body.size || '1:1') }
+  }
+  async function martSubmit(body: Json) {
+    const config = martConfig(body), input = await fillInputs(body, 'apimart', config.model)
+    return deps.submitMart(config, input.prompt, input.refs, input.maskUrl)
+  }
+  async function martStatus(body: Json) {
+    const config = martConfig(body)
+    if (typeof body.requestId !== 'string' || !/^[\w-][\w./:-]{0,199}$/.test(body.requestId)) throw new LayerSplitError('补全任务编号无效。')
+    return deps.readMart(config, body.requestId)
   }
   async function submit(body: Json) {
     const key = providerKey(body.apiKey)
@@ -193,7 +193,7 @@ export function createLayerSplitService(deps: Dependencies) {
     }
     return { images }
   }
-  return { submit, status, result, segmentSubmit, editSubmit }
+  return { submit, status, result, segmentSubmit, editSubmit, martSubmit, martStatus }
 }
 
 export function layerSplitPlugin(deps: Dependencies): Plugin {
@@ -205,7 +205,7 @@ export function layerSplitPlugin(deps: Dependencies): Plugin {
         res.setHeader('Cache-Control', 'no-store')
         deps.sendJson(res, 200, { configured: Boolean(process.env.FAL_KEY?.trim()) }); return
       }
-      const operations = { '/submit': 'submit', '/status': 'status', '/result': 'result', '/segment-submit': 'segmentSubmit', '/edit-submit': 'editSubmit' } as const
+      const operations = { '/submit': 'submit', '/status': 'status', '/result': 'result', '/segment-submit': 'segmentSubmit', '/edit-submit': 'editSubmit', '/apimart/submit': 'martSubmit', '/apimart/status': 'martStatus' } as const
       if (!Object.hasOwn(operations, route)) { next(); return }
       res.setHeader('Cache-Control', 'no-store')
       if (req.method !== 'POST') { deps.sendJson(res, 405, { error: '仅支持 POST 请求。' }); return }
@@ -218,8 +218,9 @@ export function layerSplitPlugin(deps: Dependencies): Plugin {
         const operation = operations[route as keyof typeof operations]
         deps.sendJson(res, 200, await service[operation](body))
       } catch (error) {
-        deps.sendJson(res, error instanceof LayerSplitError ? error.statusCode : 500, {
-          error: error instanceof LayerSplitError ? error.message : '分层服务连接失败，请检查网络后继续获取结果。',
+        const known = error instanceof LayerSplitError || error instanceof FalQueueError
+        deps.sendJson(res, known ? error.statusCode : 500, {
+          error: known ? error.message : '分层服务连接失败，请检查网络后继续获取结果。',
         })
       }
     })

@@ -41,7 +41,6 @@ type Props = {
   sourceName?: string
   models: MultiAngleModelOption[]
   initialModelId: string
-  modelsLoading?: boolean
   busy?: boolean
   onClose: () => void
   onGenerate: (result: MultiAngleResult) => Promise<void>
@@ -160,7 +159,7 @@ function buildPrompt(view: Preset, extraPrompt: string) {
   ].filter(Boolean).join('\n')
 }
 
-export default function MultiAngleStudio({ sourceImageUrl, sourceName, models, initialModelId, modelsLoading = false, busy = false, onClose, onGenerate }: Props) {
+export default function MultiAngleStudio({ sourceImageUrl, sourceName, models, initialModelId, busy = false, onClose, onGenerate }: Props) {
   const orbitCanvasRef = useRef<HTMLCanvasElement>(null)
   const modelPickerRef = useRef<HTMLDivElement>(null)
   const initialModel = models.find((model) => model.id === initialModelId) || models[0] || { id: initialModelId, label: initialModelId || '当前图像模型' }
@@ -205,8 +204,8 @@ export default function MultiAngleStudio({ sourceImageUrl, sourceName, models, i
   }, [modelMenuOpen])
 
   useEffect(() => {
-    if (submitting || busy || modelsLoading) setModelMenuOpen(false)
-  }, [busy, modelsLoading, submitting])
+    if (submitting || busy) setModelMenuOpen(false)
+  }, [busy, submitting])
 
   useEffect(() => {
     const canvas = orbitCanvasRef.current
@@ -436,11 +435,11 @@ export default function MultiAngleStudio({ sourceImageUrl, sourceName, models, i
                 <button
                   className="multi-angle-model-trigger"
                   type="button"
-                  disabled={submitting || busy || modelsLoading || models.length <= 1}
+                  disabled={submitting || busy || models.length <= 1}
                   aria-label={`多角度生成模型：${selectedModel.label}`}
                   aria-haspopup="listbox"
                   aria-expanded={modelMenuOpen}
-                  title={modelsLoading ? '正在读取可用模型' : modelMenuOpen ? '收起模型列表' : '展开模型列表'}
+                  title={modelMenuOpen ? '收起模型列表' : '展开模型列表'}
                   onClick={() => setModelMenuOpen((open) => !open)}
                   onKeyDown={(event) => {
                     if (event.key !== 'ArrowDown') return
@@ -449,7 +448,7 @@ export default function MultiAngleStudio({ sourceImageUrl, sourceName, models, i
                   }}
                 >
                   <span>{selectedModel.label}</span>
-                  {modelsLoading ? <Loader2 className="multi-angle-model-spinner" size={16} aria-hidden="true" /> : <ChevronDown size={16} aria-hidden="true" />}
+                  <ChevronDown size={16} aria-hidden="true" />
                 </button>
                 {modelMenuOpen && (
                   <div className="multi-angle-model-menu" role="listbox" aria-label="可选多角度生成模型">

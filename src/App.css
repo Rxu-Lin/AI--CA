@@ -150,12 +150,6 @@
   color: #dcdcdc;
 }
 
-.header-actions .api-status-button.change2pro {
-  border-color: rgba(183, 183, 183, 0.28);
-  background: rgba(183, 183, 183, 0.08);
-  color: #d4d4d4;
-}
-
 .header-actions .api-status-button.configured {
   border-color: rgba(184, 184, 184, 0.28);
   background: rgba(184, 184, 184, 0.08);
@@ -168,11 +162,6 @@
   border-radius: 50%;
   background: var(--faint);
   box-shadow: 0 0 0 3px rgba(112, 112, 112, 0.1);
-}
-
-.api-status-button.change2pro .api-status-dot {
-  background: var(--warning);
-  box-shadow: 0 0 0 3px rgba(183, 183, 183, 0.12);
 }
 
 .api-status-button.configured .api-status-dot {
@@ -430,9 +419,14 @@
   text-align: left;
 }
 
-.canvas-context-menu button:hover {
+.canvas-context-menu button:enabled:hover {
   color: #fbfbfb;
   background: rgba(180, 180, 180, 0.1);
+}
+
+.canvas-context-menu button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .react-flow {
@@ -648,10 +642,6 @@
     0 0 0 0.5px rgba(0, 0, 0, 0.44);
 }
 
-.workflow-node.outpaint {
-  width: 410px;
-}
-
 .workflow-node-shell {
   position: relative;
   width: max-content;
@@ -704,7 +694,7 @@
 }
 
 .generation-panel-settings.image-generation-toolbar {
-  grid-template-columns: minmax(0, 1fr) 134px 88px 36px;
+  grid-template-columns: 94px minmax(0, 1fr) 120px 74px 36px;
   align-items: end;
 }
 
@@ -1812,186 +1802,6 @@
   }
 }
 
-.outpaint-editor {
-  display: grid;
-  gap: 9px;
-  margin: 0 12px 12px;
-  border: 1px solid rgba(172, 172, 172, 0.14);
-  border-radius: 10px;
-  background: rgba(11, 11, 11, 0.44);
-  padding: 10px;
-}
-
-.outpaint-editor-heading,
-.outpaint-inset-values {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  color: #989898;
-  font-size: 10px;
-}
-
-.outpaint-editor-heading output {
-  color: #e1e1e1;
-  font-variant-numeric: tabular-nums;
-  font-weight: 650;
-}
-
-.outpaint-stage {
-  position: relative;
-  width: 100%;
-  min-height: 150px;
-  max-height: 320px;
-  overflow: visible;
-  border: 1px solid rgba(231, 231, 231, 0.34);
-  border-radius: 7px;
-  background-color: #101010;
-  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.14) 0.8px, transparent 0.9px);
-  background-size: 12px 12px;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45) inset;
-  touch-action: none;
-}
-
-.outpaint-result,
-.outpaint-source,
-.outpaint-protected-outline {
-  position: absolute;
-  user-select: none;
-}
-
-.outpaint-result {
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  border-radius: 6px;
-  object-fit: fill;
-}
-
-.outpaint-source {
-  z-index: 2;
-  display: block;
-  object-fit: fill;
-}
-
-.outpaint-source-empty {
-  display: grid;
-  place-items: center;
-  background: #171717;
-  color: #7a7a7a;
-}
-
-.outpaint-protected-outline {
-  z-index: 3;
-  display: flex;
-  align-items: flex-start;
-  justify-content: flex-start;
-  border: 1px solid rgba(238, 238, 238, 0.72);
-  box-shadow: 0 0 0 1px rgba(12, 12, 12, 0.72);
-  pointer-events: none;
-}
-
-.outpaint-protected-outline span {
-  margin: 5px;
-  border-radius: 999px;
-  background: rgba(9, 9, 9, 0.72);
-  color: rgba(245, 245, 245, 0.88);
-  padding: 3px 6px;
-  font-size: 9px;
-  line-height: 1;
-  backdrop-filter: blur(8px);
-}
-
-.outpaint-handle {
-  --handle-size: 10px;
-  position: absolute;
-  z-index: 5;
-  width: var(--handle-size);
-  height: var(--handle-size);
-  border: 1px solid #171717;
-  border-radius: 3px;
-  background: #e4e4e4;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.34);
-  padding: 0;
-}
-
-.outpaint-handle:hover:not(:disabled) {
-  background: #ffffff;
-}
-
-.outpaint-handle.top,
-.outpaint-handle.bottom {
-  left: 50%;
-  margin-left: -5px;
-  cursor: ns-resize;
-}
-
-.outpaint-handle.left,
-.outpaint-handle.right {
-  top: 50%;
-  margin-top: -5px;
-  cursor: ew-resize;
-}
-
-.outpaint-handle.top { top: -5px; }
-.outpaint-handle.right { right: -5px; }
-.outpaint-handle.bottom { bottom: -5px; }
-.outpaint-handle.left { left: -5px; }
-.outpaint-handle.top-left { top: -5px; left: -5px; cursor: nwse-resize; }
-.outpaint-handle.top-right { top: -5px; right: -5px; cursor: nesw-resize; }
-.outpaint-handle.bottom-right { right: -5px; bottom: -5px; cursor: nwse-resize; }
-.outpaint-handle.bottom-left { bottom: -5px; left: -5px; cursor: nesw-resize; }
-
-.outpaint-inset-values {
-  justify-content: flex-start;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.025);
-  padding: 6px 8px;
-}
-
-.outpaint-inset-values span {
-  flex: 1;
-  text-align: center;
-}
-
-.outpaint-inset-values strong {
-  color: #e1e1e1;
-  font-variant-numeric: tabular-nums;
-  font-weight: 620;
-}
-
-.outpaint-presets {
-  display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: 5px;
-}
-
-.outpaint-presets button {
-  min-width: 0;
-  height: 28px;
-  border: 1px solid rgba(185, 185, 185, 0.13);
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.025);
-  color: #949494;
-  cursor: pointer;
-  padding: 0 3px;
-  font-size: 9px;
-}
-
-.outpaint-presets button:hover:not(:disabled),
-.outpaint-presets button.active {
-  border-color: rgba(230, 230, 230, 0.36);
-  background: rgba(255, 255, 255, 0.08);
-  color: #f4f4f4;
-}
-
-.outpaint-editor-hint {
-  margin: 0;
-  color: #7e7e7e;
-  font-size: 10px;
-  line-height: 1.45;
-}
-
 .node-error {
   margin: 0 12px 12px;
   border: 1px solid rgba(185, 185, 185, 0.2);
@@ -2338,6 +2148,8 @@
 }
 
 .workflow-wire {
+  --wire-fade: 180ms;
+  --wire-breath-floor: 0.68;
   --xy-edge-stroke: currentColor;
   --xy-edge-stroke-selected: currentColor;
   --xy-connectionline-stroke: currentColor;
@@ -2345,54 +2157,64 @@
   transition: color var(--wire-fade) ease;
 }
 
-.workflow-wire.lit { color: #dadada; }
+.workflow-wire.lit {
+  --wire-breath-floor: 0.47;
+  color: #e4e4e4;
+}
 
 .flow-shell .react-flow__arrowhead .arrowclosed {
   stroke: context-stroke;
   fill: context-stroke;
 }
 
-.wire-glow,
-.wire-surface {
-  display: none;
+.wire-light {
   pointer-events: none;
-  opacity: 0;
-  transition: opacity var(--wire-fade) ease, display var(--wire-fade) allow-discrete;
+}
+
+.wire-pulse {
   fill: none;
   stroke: white;
+  stroke-width: 1.925;
   stroke-linecap: butt;
+  filter: drop-shadow(0 0 1.4px rgb(255 255 255 / 90%)) drop-shadow(0 0 2.4px rgb(255 255 255 / 60%));
+  animation: wire-transfer var(--wire-cycle) linear(0, 1 var(--wire-arrival), 1) var(--wire-delay) var(--wire-repeat) both;
 }
 
-.wire-glow {
-  stroke-width: 3.5;
-  stroke-opacity: 0.46;
-  filter: blur(0.3px) drop-shadow(0 0 1.4px rgb(255 255 255 / 78%));
+.wire-contact {
+  stroke: none;
+  animation: wire-contact-glow var(--wire-cycle)
+    linear(0, 1 var(--glint-peak), 0.45 var(--glint-half), 0 var(--glint-gone), 0)
+    var(--wire-delay) var(--wire-repeat) both;
+}
+
+.wire-contact.arrival { animation-delay: calc(var(--wire-delay) + var(--wire-touch)); }
+
+@keyframes wire-contact-glow {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.workflow-wire :is(.react-flow__edge-path, .react-flow__connection-path) {
   animation: wire-breathe 3.2s ease-in-out infinite;
+  transition: filter var(--wire-fade) ease;
 }
 
-.wire-surface {
-  stroke-width: 1.55;
-  animation: wire-surface-flow 2.8s linear infinite;
-}
-
-.workflow-wire.lit :is(.react-flow__edge-path, .react-flow__connection-path) { stroke-opacity: 0.88; }
-.workflow-wire :is(.react-flow__edge-path, .react-flow__connection-path) { transition: stroke-opacity var(--wire-fade) ease; }
-
-.workflow-wire.lit :is(.wire-glow, .wire-surface) { display: inline; opacity: 1; }
-
-@starting-style {
-  .workflow-wire.lit { color: var(--wire-idle-color); }
-  .workflow-wire.lit :is(.wire-glow, .wire-surface) { opacity: 0; }
+.workflow-wire.lit :is(.react-flow__edge-path, .react-flow__connection-path) {
+  filter: drop-shadow(0 0 1.6px rgb(255 255 255 / 88%));
 }
 
 @keyframes wire-breathe {
-  0%, 100% { stroke-opacity: 0.20; }
-  50% { stroke-opacity: 0.74; }
+  0%, 100% { stroke-opacity: var(--wire-breath-floor); }
+  50% { stroke-opacity: 1; }
 }
 
-@keyframes wire-surface-flow {
+@starting-style {
+  .workflow-wire.lit { color: var(--wire-idle-color); }
+}
+
+@keyframes wire-transfer {
   from { stroke-dashoffset: 0; }
-  to { stroke-dashoffset: var(--sheen-travel); }
+  to { stroke-dashoffset: var(--wire-travel); }
 }
 
 .edge-disconnect-indicator {
@@ -2428,9 +2250,10 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .wire-glow, .wire-surface { animation: none; }
-  .workflow-wire.lit .wire-surface { display: none; }
-  .workflow-wire, .wire-glow, .wire-surface, .edge-disconnect-indicator,
+  .wire-light { display: none; }
+  .wire-pulse, .wire-contact,
+  .workflow-wire :is(.react-flow__edge-path, .react-flow__connection-path) { animation: none; }
+  .workflow-wire, .edge-disconnect-indicator,
   .workflow-wire :is(.react-flow__edge-path, .react-flow__connection-path) { transition: none; }
 }
 
@@ -3143,170 +2966,10 @@
   color: #dedede;
 }
 
-.change2pro-family-picker {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
-}
-
-.change2pro-family-picker button {
-  display: flex;
-  min-width: 0;
-  height: 42px;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  border: 1px solid rgba(153, 153, 153, 0.16);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.035);
-  color: #b5b5b5;
-  cursor: pointer;
-  padding: 0 11px;
-  text-align: left;
-  transition: border-color 160ms ease, background 160ms ease, color 160ms ease;
-}
-
-.change2pro-family-picker button:hover,
-.change2pro-family-picker button.active {
-  border-color: rgba(180, 180, 180, 0.42);
-  background: rgba(180, 180, 180, 0.1);
-  color: #f9f9f9;
-}
-
-.change2pro-family-picker button.active {
-  box-shadow: 0 0 0 1px rgba(180, 180, 180, 0.08) inset;
-}
-
-.change2pro-family-picker strong {
-  overflow: hidden;
-  font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.field .change2pro-family-picker small {
-  flex: 0 0 auto;
-  color: rgba(176, 176, 176, 0.68);
-  font-size: 9px;
-  white-space: nowrap;
-}
-
-.field .change2pro-family-picker button.active small {
-  color: rgba(236, 236, 236, 0.76);
-}
-
-.field .change2pro-family-help {
-  color: rgba(165, 165, 165, 0.72);
-  font-size: 10px;
-  line-height: 1.45;
-}
-
-.change2pro-model-picker {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 8px;
-}
-
-.change2pro-model-picker button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-width: 84px;
-  border: 1px solid rgba(180, 180, 180, 0.28);
-  border-radius: 8px;
-  background: rgba(180, 180, 180, 0.1);
-  color: #e9e9e9;
-  cursor: pointer;
-  font-size: 12px;
-  font-weight: 650;
-}
-
-.change2pro-model-picker button:hover:not(:disabled) {
-  border-color: rgba(180, 180, 180, 0.48);
-  background: rgba(180, 180, 180, 0.16);
-}
-
-.change2pro-model-picker button:disabled {
-  cursor: not-allowed;
-  opacity: 0.48;
-}
-
-.change2pro-model-picker button svg {
-  animation: spin 1s linear infinite;
-}
-
-.field .change2pro-model-message {
-  color: rgba(165, 165, 165, 0.72);
-  font-size: 10px;
-  line-height: 1.45;
-}
-
-.field .change2pro-model-message.success {
-  color: rgba(201, 201, 201, 0.82);
-}
-
-.field .change2pro-model-message.error {
-  color: rgba(175, 175, 175, 0.9);
-}
-
 .field .api-field-help {
   color: rgba(165, 165, 165, 0.76);
   font-size: 10px;
   line-height: 1.5;
-}
-
-.change2pro-resolution-section {
-  display: grid;
-  gap: 8px;
-  margin-top: 4px;
-}
-
-.change2pro-resolution-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.field .change2pro-resolution-head span {
-  color: #d4d4d4;
-  font-size: 11px;
-  font-weight: 650;
-}
-
-.field .change2pro-resolution-head small {
-  color: rgba(165, 165, 165, 0.7);
-  font-size: 10px;
-}
-
-.change2pro-resolution-picker {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.change2pro-resolution-picker button {
-  height: 34px;
-  border: 1px solid rgba(153, 153, 153, 0.16);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.035);
-  color: #b7b7b7;
-  cursor: pointer;
-  font-size: 12px;
-  font-weight: 680;
-  transition: border-color 160ms ease, background 160ms ease, color 160ms ease;
-}
-
-.change2pro-resolution-picker button:hover,
-.change2pro-resolution-picker button.active {
-  border-color: rgba(180, 180, 180, 0.42);
-  background: rgba(180, 180, 180, 0.12);
-  color: #f1f1f1;
-}
-
-.change2pro-resolution-picker button.active {
-  box-shadow: 0 0 0 1px rgba(180, 180, 180, 0.08) inset;
 }
 
 .apimart-model-stack {

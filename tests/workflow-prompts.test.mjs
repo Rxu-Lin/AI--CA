@@ -92,7 +92,7 @@ test('@ references belong to the current generation node and follow port order',
 function generationHarness(kind, prompt) {
   const requests = []
   const context = helpers([...inputHelpers, 'generateImageInNode', 'generateVideoInNode', 'useVersionAsOutput',
-    'referenceSizeInputUrl', 'referenceRequestSize'], {
+    'referenceSizeInputUrl', 'referenceRequestSize', 'nodeImageConfig', 'providerImageModels'], {
     ...inputDependencies,
     versionsByNode: new Map(), generationProjectRef: { current: 0 },
     nodes: [node('output', kind, { prompt, size: '1024x1024' })], edges: [], history: [],
@@ -109,10 +109,79 @@ function generationHarness(kind, prompt) {
   return { context, requests }
 }
 
+test('element edit uses the chosen provider and model for the result, retaining the draft when the service is unavailable', async () => {
+  const common = { id: 'gemini-3-pro-image-preview', label: 'Nano Banana Pro', resolutions: ['1K', '2K'], defaultResolution: '1K', maxReferenceImages: 14 }
+  const martOnly = { ...common, id: 'midjourney-v8.2' }
+  const source = node('source', 'image', { imageProvider: 'apimart', imageUrl: '/original.png', model: martOnly.id, imageSize: '2K' })
+  const requests = []
+  const ctx = helpers(['submitElementEdit', 'changeElementEditProvider', 'referenceEditModels', 'isApiMode',
+    'nodeImageConfig', 'imageProviderForMode', 'providerImageModels'], {
+    apiConfig: { mode: 'apimart', model: martOnly.id, imageSize: '1K', apiKey: 'mart-fixture', size: '1024x1024' },
+    defaultApiConfig: { mode: 'mock', model: 'local-simulated' }, apiModePreset: mode => ({ mode }),
+    apiMartModels: [common, martOnly], falImageModels: [common, { ...common, id: 'text-only', maxReferenceImages: 0 }],
+    elementEditSession: { nodeId: source.id, provider: 'apimart', modelId: martOnly.id },
+    falConfig: { ready: false }, falConfigReady: value => value.ready,
+    nodes: [source], edges: [], id: prefix => prefix + '-test', getAbsoluteNodePosition: () => source.position,
+    getWorkflowNodeSize: () => ({ width: 310 }), nearestAspectRatioOption: () => ({ size: '864x1536' }),
+    defaultLightDirection: {}, imageInputHandlePrefix: 'image-', normalizeImageInputEdges: edges => edges,
+    setElementEditSession: value => { ctx.elementEditSession = typeof value === 'function' ? value(ctx.elementEditSession) : value },
+    setNodes: fn => { ctx.nodes = fn(ctx.nodes) }, setEdges: fn => { ctx.edges = fn(ctx.edges) },
+    setSelectedNodeId() {}, markDirty() {}, setToast() {}, window: { setTimeout() {} },
+    executeElementEditGeneration: (...args) => requests.push(args),
+  })
+  assert.deepEqual(plain(ctx.referenceEditModels('fal').map(m => m.id)), [common.id])
+  ctx.changeElementEditProvider('fal')
+  assert.equal(ctx.elementEditSession.modelId, common.id)
+  ctx.changeElementEditProvider('apimart')
+  assert.equal(ctx.elementEditSession.modelId, common.id)
+  ctx.changeElementEditProvider('fal')
+  const result = { sourceWidth: 1152, sourceHeight: 2048, operations: [{ prompt: '金色瓶盖', maskUrl: '/mask' }], prompt: '金色瓶盖' }
+  await assert.rejects(ctx.submitElementEdit(result), /fal 专项服务/)
+  assert.equal(ctx.nodes.length, 1)
+  assert.equal(requests.length, 0)
+  assert.equal(ctx.elementEditSession.provider, 'fal')
+  ctx.falConfig.ready = true
+  await ctx.submitElementEdit(result)
+  const [output, original, operations, config] = requests[0]
+  assert.equal(output.data.imageProvider, 'fal')
+  assert.equal(output.data.model, common.id)
+  assert.equal(output.data.size, '1152x2048')
+  assert.deepEqual([config.mode, config.model, config.imageSize, config.size, config.apiKey], ['fal', common.id, '2K', '864x1536', ''])
+  assert.equal(original, '/original.png')
+  assert.equal(operations, result.operations)
+  assert.deepEqual([ctx.edges[0].source, ctx.edges[0].target], ['source', output.id])
+  assert.equal(ctx.nodes[0].data.model, martOnly.id)
+  assert.equal(ctx.apiConfig.mode, 'apimart')
+})
+
+test('a canvas can run mixed image providers and serialize each node without copying credentials', async () => {
+  const { context, requests } = generationHarness('image', '同一画布的两种生图服务')
+  const model = { id: 'seedream-5-5', label: 'Seedream 5.5', defaultResolution: '2K', resolutions: ['1K', '2K'], maxReferenceImages: 10 }
+  context.falImageModels = [model]
+  context.apiMartModels = [model]
+  const mart = { ...context.apiConfig, mode: 'apimart', endpoint: 'https://api.apimart.ai/v1/images/generations', apiKey: 'test-mart-key', model: model.id }
+  context.apiConfig = mart
+  context.apiModePreset = mode => ({ mode, model: model.id, imageSize: '2K' })
+  context.readStoredApiProfile = mode => { assert.equal(mode, 'apimart'); return mart }
+  Object.assign(context.nodes[0].data, { imageProvider: 'fal', model: model.id, imageSize: '2K' })
+  context.nodes.push(node('mart', 'image', { prompt: '另一张', model: model.id, imageProvider: 'apimart' }))
+  await context.generateImageInNode('output')
+  context.apiConfig = { ...mart, mode: 'fal', endpoint: '', apiKey: '' }
+  await context.generateImageInNode('mart')
+  assert.deepEqual(requests.map(([, config]) => [config.mode, config.model, config.apiKey]), [
+    ['fal', model.id, ''], ['apimart', model.id, 'test-mart-key'],
+  ])
+  const { cleanNode } = helpers(['cleanNode'])
+  const saved = plain(context.nodes.map(cleanNode))
+  assert.deepEqual(saved.map(n => n.data.imageProvider), ['fal', 'apimart'])
+  assert.ok(saved.every(n => !('apiKey' in n.data) && !('endpoint' in n.data) && n.data.status === 'done'))
+})
+
 test('Reference Size follows Image 1 through replacement and keeps exact sizes on each output version', async () => {
   const { context, requests } = generationHarness('image', '产品摄影')
   context.nodes[0].data.followReferenceSize = true
-  context.apiConfig.mode = 'change2pro'
+  context.apiMartModels = [{ id: 'seedream-5-5', resolutions: ['1K', '2K'], defaultResolution: '2K', maxReferenceImages: 10 }]
+  Object.assign(context.apiConfig, { mode: 'apimart', model: 'seedream-5-5' })
   context.apiConfig.imageSize = '2K'
   context.aspectRatioOptions = [{ value: '16:9', size: '1536x864' }, { value: '9:16', size: '864x1536' }]
   context.nodes.push(node('first', 'reference', { size: '1024x1024' }), node('second', 'reference', { imageUrl: '/other' }))
@@ -163,10 +232,10 @@ test('exact-size cover centers the crop on each axis and skips resampling on an 
 
 test('empty-canvas starters connect one reference and use the selected model and settings', () => {
   let sequence = 0
-  const context = helpers(['addCanvasStarter', 'addReferenceImageStarter', 'addVideoStarter', 'addProductRetouchStarter'], {
+  const context = helpers(['addCanvasStarter', 'addReferenceImageStarter', 'addVideoStarter', 'addProductRetouchStarter', 'imageProviderForMode'], {
     ...inputDependencies,
     nodes: [], edges: [], productRetouchPrompt: '产品图精修',
-    apiConfig: { model: 'gpt-image-2', videoModel: 'MiniMax-H3', size: '864x1536', imageSize: '2K' },
+    apiConfig: { model: 'seedream-5-5', videoModel: 'MiniMax-H3', size: '864x1536', imageSize: '2K' },
     defaultApiConfig: { size: '1024x1024' }, defaultLightDirection: { enabled: false },
     findApiMartVideoModel: id => {
       assert.equal(id, 'MiniMax-H3')
@@ -393,7 +462,7 @@ test('new image results clear a widescreen source and reserve their own full wid
 })
 
 test('importing during a rerun restores the last usable media and leaves an edited outpaint region clear', () => {
-  const context = helpers(['normalizeImportedProject', 'cleanNode', 'cleanEdge'], {
+  const context = helpers(['normalizeImportedProject', 'migrateSavedImageSettings', 'cleanNode', 'cleanEdge'], {
     migrateLegacyPromptNodes, normalizeImageInputEdges: edges => edges,
   })
   const history = ['saved', 'draft'].map(id => ({ id, imageUrl: '/archived', status: '成功' }))
@@ -407,6 +476,36 @@ test('importing during a rerun restores the last usable media and leaves an edit
   assert.equal(restored.nodes[0].data.resultCopied, undefined)
   assert.equal(restored.nodes[1].data.imageUrl, undefined)
   assert.equal(restored.nodes[2].data.status, 'idle')
+})
+
+test('import migrates editable image settings while preserving the original media, version model and other tools', () => {
+  const fallback = { id: 'gemini-3-pro-image-preview', label: 'Nano Banana Pro' }
+  const ctx = helpers(['normalizeImportedProject', 'migrateSavedImageSettings', 'isApiMode', 'imageProviderForMode',
+    'cleanNode', 'cleanEdge', 'findApiMartModel', 'apiModelDisplayName'], {
+    migrateLegacyPromptNodes, normalizeImageInputEdges: edges => edges, defaultApiConfig: { model: 'local-simulated' },
+    apiMartModels: [fallback, { id: 'gpt-image-2.6-flare', label: 'GPT Image 2.6 Flare' }], flareModel: 'gpt-image-2.6-flare',
+  })
+  const source = { nodes: [
+    node('image', 'image', { status: 'done', model: 'gpt-image-2', imageUrl: '/original.png', imageProvider: 'grsai',
+      multiAngleSettings: { modelId: 'gpt-image-2', modelLabel: 'GPT Image 2' } }),
+    node('sketch', 'reference', { sketch: { model: 'nano-banana-pro::2k', layers: [] }, imageUrl: '/sketch.png' }),
+    node('outpaint', 'outpaint', { outpaintProvider: 'change2pro', model: 'gpt-image-2' }),
+    node('layer', 'image', { model: 'Qwen-Image-Layered', layerDocument: {}, imageUrl: '/layers.png' }),
+    node('video', 'video', { model: 'seedance-2.5', videoUrl: '/clip.mp4' }),
+  ], history: [], edges: [edge('link', 'sketch', 'image', 'image-1')] }
+  const restored = ctx.normalizeImportedProject(source)
+  assert.equal(restored.history.find(record => record.id === 'image').model, 'gpt-image-2')
+  assert.equal(restored.nodes[0].data.imageUrl, '/original.png')
+  assert.equal(restored.nodes[0].data.imageProvider, undefined)
+  assert.equal(restored.nodes[0].data.model, fallback.id)
+  assert.equal(restored.nodes[0].data.multiAngleSettings.modelLabel, fallback.label)
+  assert.equal(restored.nodes[1].data.sketch.model, fallback.id)
+  assert.equal(restored.nodes[2].data.outpaintProvider, undefined)
+  assert.equal(restored.nodes[2].data.model, 'gpt-image-2.6-flare')
+  assert.equal(restored.nodes[3].data.model, 'Qwen-Image-Layered')
+  assert.equal(restored.nodes[4].data.model, 'seedance-2.5')
+  assert.equal(restored.edges.length, 1)
+  assert.deepEqual(plain(ctx.normalizeImportedProject(restored)), plain(restored))
 })
 
 test('image and video show all generation controls in the active floating panel only', async () => {
@@ -458,13 +557,14 @@ test('image and video show all generation controls in the active floating panel 
     assert.match(panel, new RegExp(`aria-label="${kind === 'image' ? '图像' : '视频'}生成模型"`))
     assert.match(panel, /画面比例/)
     assert.match(panel, /清晰度/)
-    assert.equal((panel.match(/role="combobox"/g) || []).length, 3)
+    assert.equal((panel.match(/role="combobox"/g) || []).length, kind === 'image' ? 4 : 3)
     assert.match(panel, /generation-submit/)
     assert.match(panel, /generation-submit-run/)
     assert.match(panel, />Run<\/button>/)
     assert.doesNotMatch(panel, />生成视频<\/button>/)
     if (kind === 'image') {
       assert.match(panel, /image-generation-toolbar/)
+      assert.match(panel, /aria-label="生图 API"/)
     }
     if (kind === 'video') assert.match(panel, /视频生成时长/)
     const resultData = { ...props.data, status: 'done', [kind === 'video' ? 'videoUrl' : 'imageUrl']: kind === 'video' ? '/output.mp4' : '/output.png' }
@@ -474,7 +574,7 @@ test('image and video show all generation controls in the active floating panel 
     assert.doesNotMatch(html, /放大查看/)
     const busyHtml = renderToStaticMarkup(React.createElement(context.WorkflowCard, { ...props, data: { ...resultData, status: 'generating' } }))
     assert.doesNotMatch(busyHtml, /放大查看/)
-    assert.equal((busyHtml.match(/<button[^>]*role="combobox"[^>]*disabled=""/g) || []).length, 3)
+    assert.equal((busyHtml.match(/<button[^>]*role="combobox"[^>]*disabled=""/g) || []).length, kind === 'image' ? 4 : 3)
     const busyButton = busyHtml.match(/<button class="generation-submit generation-submit-run"[^>]*>[\s\S]*?<\/button>/)?.[0]
     assert.ok(busyButton, 'generating keeps the same square Run button')
     assert.match(busyButton, /disabled=""/)
@@ -489,16 +589,15 @@ test('image and video show all generation controls in the active floating panel 
 test('multi-angle generation uses the model selected in the editor', async () => {
   let sequence = 0
   const executions = []
-  const context = helpers(['submitMultiAngle'], {
+  const context = helpers(['submitMultiAngle', 'nodeImageConfig', 'providerImageModels', 'imageProviderForMode'], {
     multiAngleSession: { nodeId: 'source', sourceImageUrl: '/source.png' },
     nodes: [node('source', 'reference', { imageUrl: '/source.png', title: 'Source' })],
     edges: [],
     apiConfig: { mode: 'apimart', model: 'model-a', imageSize: '1K' },
-    imageGenerationModelOptions: [
-      { id: 'model-a', label: 'Model A' },
-      { id: 'model-b', label: 'Model B' },
+    apiMartModels: [
+      { id: 'model-a', label: 'Model A', resolutions: ['1K'], defaultResolution: '1K' },
+      { id: 'model-b', label: 'Model B', resolutions: ['2K'], defaultResolution: '2K' },
     ],
-    findApiMartModel: id => ({ id, resolutions: ['2K'], defaultResolution: '2K' }),
     findImageResultPosition: node => node.position,
     id: prefix => `${prefix}-${++sequence}`,
     defaultLightDirection: { x: 0, y: 0, enabled: false },

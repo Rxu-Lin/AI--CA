@@ -87,6 +87,10 @@
 .fine-layer-elements span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; }
 .fine-layer-elements button { border: 0; background: none; padding: 5px; }
 .fine-layer-foot-note, .fine-layer-foot .layer-split-foot-note { display: flex; align-items: center; gap: 6px; }
+.fine-fill-field { display: grid; gap: 6px; margin: 10px 0; min-width: 0; }
+.fine-fill-field > span { color: #b4b4b4; font-size: 11px; }
+.fine-fill-field .node-model-picker.open { z-index: 21; }
+.fine-fill-field .node-model-menu { position: relative; top: auto; margin-top: 4px; max-height: min(220px, 32vh); overflow-y: auto; }
 .fine-layer-body .node-model-picker { width: 100%; }
 .fine-layer-body .node-model-select { width: 100%; min-height: 36px; justify-content: space-between; color: #ddd; border: var(--glass-frame-width) solid transparent; border-radius: 12px; background: var(--glass-control-fill) padding-box, var(--glass-edge) border-box; }
 .fine-layer-body .node-model-select span { font-size: 11px; }

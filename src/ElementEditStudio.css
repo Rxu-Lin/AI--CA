@@ -56,8 +56,13 @@
 .element-edit-marker-editor .element-edit-prompt textarea { min-height: 86px; }
 .element-edit-prompt textarea { min-height: 132px; resize: vertical; border: 1px solid #3f3f3f; border-radius: 8px; outline: 0; background: #101010; color: #f2f2f2; padding: 10px; font: inherit; line-height: 1.55; }
 .element-edit-prompt textarea:focus { border-color: rgba(175, 175, 175,.55); box-shadow: 0 0 0 3px rgba(175, 175, 175,.07); }
-.element-edit-output-info { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
-.element-edit-output-info span { display: grid; gap: 4px; border: 1px solid #373737; border-radius: 7px; background: #141414; color: #7f7f7f; padding: 8px; font-size: 9px; }
+.element-edit-generation-field { display: grid; gap: 6px; min-width: 0; color: #b4b4b4; }
+.element-edit-generation-field .node-model-picker { width: 100%; }
+.element-edit-generation-field .node-model-picker.open { z-index: 21; }
+.element-edit-generation-field .node-model-select { justify-content: flex-start; height: 34px; padding: 0 30px 0 10px; }
+.element-edit-generation-field .node-model-menu { max-height: min(240px, 36vh); overflow-y: auto; overscroll-behavior: contain; }
+.element-edit-generation-field .node-model-option { text-align: left; border: 0; }
+.element-edit-output-info span { display: flex; align-items: center; justify-content: space-between; gap: 8px; border: 1px solid #373737; border-radius: 7px; background: #141414; color: #7f7f7f; padding: 8px; font-size: 9px; }
 .element-edit-output-info strong { overflow: hidden; color: #dedede; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .element-edit-error { margin: 14px; border: 1px solid rgba(142, 142, 142,.28); border-radius: 8px; background: rgba(50, 50, 50,.18); color: #d0d0d0; padding: 10px; font-size: 10px; line-height: 1.5; }
 .element-edit-foot { border-top: 1px solid #313131; }

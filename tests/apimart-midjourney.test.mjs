@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
+import { falImageEndpoint, falImageReferenceLimit } from '../src/falImageModels.ts'
 
 const serverSource = readFileSync(new URL('../vite.config.ts', import.meta.url), 'utf8')
 const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
@@ -26,8 +27,8 @@ const serverNames = [
   'UpstreamHttpError', 'apiMartModelConfigs', 'stringValue', 'knownErrorText', 'httpFailureMessage', 'compactJson',
   'parseJsonLikeResponse', 'postJson', 'getJson', 'aspectRatioFromSize', 'apiMartSiblingEndpoint', 'apiMartTaskEndpoint',
   'apiMartTaskData', 'apiMartTaskId', 'apiMartImageUrl', 'apiMartMidjourneyImageUrl', 'apiMartMidjourneySize',
-  'apiMartTaskStatus', 'apiMartTaskError', 'apiMartResolution', 'requestApiMartImage',
-  'prepareGrsAiReferenceImages', 'shouldInlineGrsAiReference', 'validateReferenceImage', 'parseDataUrl',
+  'apiMartTaskStatus', 'apiMartTaskError', 'apiMartResolution', 'readApiMartImageTask', 'requestApiMartImage',
+  'prepareReferenceImages', 'shouldInlineReferenceImage', 'validateReferenceImage', 'parseDataUrl',
   'extensionFromMediaType', 'dataUrlFromImage', 'supportedReferenceMediaTypes', 'maxReferenceImageBytes', 'maxTotalReferenceImageBytes',
 ]
 const serverCode = compile(declarations(serverSource, serverNames))
@@ -36,6 +37,19 @@ const config = {
   model: 'midjourney-v8.2', imageSize: '1K', size: '864x1536',
 }
 const submitted = { code: 200, data: [{ status: 'submitted', task_id: 'task_mj_82' }] }
+
+test('native outpaint passes the alpha mask and exact work size and returns the submission receipt immediately', async () => {
+  const h = harness([submitted])
+  const maskUrl = 'data:image/png;base64,bWFzaw=='
+  const result = await h.context.requestApiMartImage({ ...config, model: 'gpt-image-2.6-flare' }, '扩展右侧', ['https://cdn.example/source.png'],
+    { maskUrl, workSize: { width: 2400, height: 1360 }, submitOnly: true })
+  assert.equal(result.requestId, 'task_mj_82')
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.calls[0].payload.mask_url, maskUrl)
+  assert.equal(h.calls[0].payload.size, '2400x1360')
+  assert.equal(h.calls[0].payload.resolution, undefined)
+  assert.equal(h.calls[0].payload.image_urls.length, 1)
+})
 const success = {
   id: 'task_mj_82', status: 'SUCCESS', action: 'IMAGINE', progress: '100%',
   grid_image_url: 'https://cdn.example/grid.png',
@@ -149,6 +163,7 @@ test('invalid ratio, missing key and oversized reference count fail before upstr
   for (const [overrides, refs, error] of [
     [{ apiKey: '' }, [], /API Key/],
     [{ model: 'unknown' }, [], /可选列表/],
+    [{ model: 'gpt-image-2' }, ['/api/assets/fixture.png'], /可选列表/],
     [{ size: '0x1024' }, [], /有效宽高比/],
     [{ size: 'broken' }, [], /有效宽高比/],
     [{ size: '15:1' }, [], /14:1/],
@@ -195,6 +210,61 @@ test('existing GPT Image 2.5 keeps public uploads, lowercase resolution and qual
 })
 
 const gpt26Variants = ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare']
+
+test('retired image providers and their stored keys are removed without changing surviving credentials or video settings', () => {
+  const values = new Map()
+  const storage = {
+    get length() { return values.size },
+    key: i => [...values.keys()][i],
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  }
+  const context = vm.createContext({ window: { localStorage: storage }, falImageEndpoint, falImageReferenceLimit })
+  vm.runInContext(compile(declarations(appSource, [
+    'API_STORAGE_KEY', 'API_PROFILE_STORAGE_KEY_PREFIX', 'removedApiModes', 'apiModeOptions',
+    'defaultApiConfig', 'apiMartApiConfig', 'apiMartModels', 'apiMartVideoModels', 'falImageModels',
+    'apiModePreset', 'apiProfileStorageKey', 'isApiMode', 'normalizeApiConfig', 'findApiMartVideoModel',
+    'readApiStorage', 'readStoredApiProfile', 'readStoredApiConfig',
+  ], ts.ScriptKind.TSX)), context)
+  const active = 'node-banana-api-config', profiles = 'node-banana-api-profile:', families = 'node-banana-change2pro-profile:'
+  const mart = { mode: 'apimart', apiKey: 'retained-fixture', endpoint: 'https://example.invalid/generate', model: 'gpt-image-2',
+    imageSize: '2K', videoModel: 'MiniMax-H3', videoResolution: '2K', videoDuration: 10 }
+  for (const retired of ['grsai', 'change2pro']) {
+    storage.setItem(active, JSON.stringify({ mode: retired, apiKey: 'retired-fixture' }))
+    for (const key of [profiles + 'grsai', profiles + 'change2pro', families + 'image2', families + 'nanoBanana', families + 'other']) storage.setItem(key, 'retired-fixture')
+    storage.setItem(profiles + 'apimart', JSON.stringify({ ...mart, change2ProFamily: 'image2' }))
+    storage.setItem(profiles + 'fal', JSON.stringify({ mode: 'fal', model: 'gpt-image-2', apiKey: 'stale-key' }))
+    storage.setItem('unrelated', 'keep')
+    assert.equal(context.readStoredApiConfig().mode, 'mock')
+    assert.deepEqual([...values.keys()].sort(), [profiles + 'apimart', profiles + 'fal', 'unrelated'].sort())
+    const migrated = JSON.parse(storage.getItem(profiles + 'apimart'))
+    assert.equal(migrated.change2ProFamily, undefined)
+    assert.equal(migrated.model, 'gemini-3-pro-image-preview')
+    for (const field of ['endpoint', 'apiKey', 'imageSize', 'videoModel', 'videoResolution', 'videoDuration']) assert.equal(migrated[field], mart[field])
+    assert.equal(context.readStoredApiProfile('fal').model, migrated.model)
+    assert.equal(context.readStoredApiProfile('fal').apiKey, '')
+    storage.setItem(active, JSON.stringify(mart))
+    assert.deepEqual(plain(context.readStoredApiConfig()), migrated)
+    assert.equal(storage.getItem(active), JSON.stringify(context.readStoredApiConfig()))
+  }
+  assert.deepEqual(plain(vm.runInContext('apiModeOptions.map(({ value }) => value)', context)), ['apimart', 'fal', 'mock'])
+  for (const mode of ['apimart', 'fal']) {
+    for (const version of ['2.5', '2.6']) for (const variant of ['flare', 'sunburst']) {
+      const model = 'gpt-image-' + version + '-' + variant
+      assert.equal(context.normalizeApiConfig(mode, { model }).model, model)
+    }
+  }
+})
+
+test('retired generation modes cannot submit an image request', async () => {
+  const context = vm.createContext({ calls: 0, requestApiMartImage: () => { context.calls++ } })
+  vm.runInContext(compile(declarations(serverSource, ['UpstreamHttpError', 'proxyImageGeneration'])), context)
+  for (const mode of ['grsai', 'change2pro']) {
+    await assert.rejects(context.proxyImageGeneration({ config: { ...config, mode }, prompt: 'test' }), err => err.statusCode === 400)
+  }
+  assert.equal(context.calls, 0)
+})
 
 test('Seedream 5.5 is selectable with matching image capabilities', () => {
   const context = vm.createContext({})

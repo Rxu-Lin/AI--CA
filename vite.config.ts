@@ -1,8 +1,10 @@
 import { defineConfig, type Plugin, type ViteDevServer } from 'vite'
 import react from '@vitejs/plugin-react'
 import { model3DAssetsPlugin } from './server/model3dPlugin.ts'
-import { layerSplitPlugin } from './server/layerSplitPlugin.ts'
+import { LayerSplitError, layerSplitPlugin } from './server/layerSplitPlugin.ts'
 import { upscalePlugin } from './server/upscalePlugin.ts'
+import { falImagePlugin } from './server/falImagePlugin.ts'
+import { workSizeAllowed, type PixelSize } from './src/outpaint.ts'
 import { deleteProjectMedia } from './server/deleteProjectMedia.ts'
 import { ZipArchive, type ArchiverError } from 'archiver'
 import { Open as ZipOpen } from 'unzipper'
@@ -17,12 +19,6 @@ import path from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { ProxyAgent, type Dispatcher } from 'undici'
-import {
-  defaultGrsAiModel,
-  findGrsAiModel,
-  normalizeGrsAiEndpoint,
-  normalizeGrsAiModel,
-} from './src/grsaiModels.js'
 
 const generatedImagesDir = path.resolve(process.cwd(), 'generated-images')
 const exportTempDir = path.resolve(process.cwd(), '.tmp-exports')
@@ -93,7 +89,7 @@ function configuredProxyUrl() {
 function shouldUseUpstreamProxy(endpoint: string) {
   try {
     const hostname = new URL(endpoint).hostname.toLowerCase()
-    return ['apimart.ai', 'change2pro.com', 'fal.run', 'fal.media'].some(
+    return ['apimart.ai', 'fal.run', 'fal.media'].some(
       (domain) => hostname === domain || hostname.endsWith(`.${domain}`),
     )
   } catch {
@@ -116,9 +112,8 @@ function getUpstreamProxyDispatcher() {
   return upstreamProxyDispatcher
 }
 
-type ApiMode = 'mock' | 'grsai' | 'change2pro' | 'apimart'
+type ApiMode = 'mock' | 'apimart'
 type ImageResolutionTier = '1K' | '1.5K' | '2K' | '3K' | '4K'
-type GptImageResolutionTier = '1K' | '2K' | '4K'
 type VideoResolutionTier = '480p' | '720p' | '768P' | '1080p' | '2K' | '4k'
 
 type ApiConfig = {
@@ -629,7 +624,7 @@ async function transformProjectImageValues(
 ) {
   for (const nodeValue of Array.isArray(project.nodes) ? project.nodes : []) {
     if (!isJsonRecord(nodeValue) || !isJsonRecord(nodeValue.data)) continue
-    for (const key of ['imageUrl', 'sourceImageUrl', 'maskUrl']) {
+    for (const key of ['imageUrl', 'sourceImageUrl', 'maskUrl', 'outpaintBaseImageUrl', 'outpaintGeneratedUrl']) {
       const value = nodeValue.data[key]
       if (typeof value === 'string' && value) nodeValue.data[key] = await transform(value)
     }
@@ -919,72 +914,6 @@ function aspectRatioFromSize(size: string) {
   return map[size] || size || '1:1'
 }
 
-const gptImageSizesByTier: Record<GptImageResolutionTier, Record<string, string>> = {
-  '1K': {
-    '16:9': '1672x941',
-    '3:2': '1536x1024',
-    '4:3': '1448x1086',
-    '1:1': '1024x1024',
-    '3:4': '1086x1448',
-    '2:3': '1024x1536',
-    '9:16': '941x1672',
-  },
-  '2K': {
-    '16:9': '2048x1152',
-    '3:2': '2048x1360',
-    '4:3': '2048x1536',
-    '1:1': '2048x2048',
-    '3:4': '1536x2048',
-    '2:3': '1360x2048',
-    '9:16': '1152x2048',
-  },
-  '4K': {
-    '16:9': '3840x2160',
-    '3:2': '3520x2336',
-    '4:3': '3312x2480',
-    '1:1': '2880x2880',
-    '3:4': '2480x3312',
-    '2:3': '2336x3520',
-    '9:16': '2160x3840',
-  },
-}
-
-function gptImageSizeFromSize(size: string, imageSize: ImageResolutionTier = '1K') {
-  const ratio = aspectRatioFromSize(size)
-  const tier: GptImageResolutionTier = imageSize === '2K' || imageSize === '4K' ? imageSize : '1K'
-  return gptImageSizesByTier[tier][ratio] || size || gptImageSizesByTier[tier]['1:1']
-}
-
-const supportedGptImageSizes = new Set(
-  Object.values(gptImageSizesByTier).flatMap((sizes) => Object.values(sizes)),
-)
-
-const supportedNanoBananaRatios = new Set(['16:9', '3:2', '4:3', '1:1', '3:4', '2:3', '9:16'])
-
-function validateGrsAiOutputSize(family: 'gpt-image' | 'nano-banana', size: string) {
-  if (family === 'gpt-image' && !supportedGptImageSizes.has(size)) {
-    throw new UpstreamHttpError(`GPT Image 2 暂不支持尺寸 ${size}，请改用画布中的标准比例。`, 400)
-  }
-  if (family === 'nano-banana' && !supportedNanoBananaRatios.has(size)) {
-    throw new UpstreamHttpError(`Nano Banana 暂不支持比例 ${size}，请改用画布中的标准比例。`, 400)
-  }
-}
-
-function grsAiResultEndpoint(generationEndpoint: string, taskId: string) {
-  const url = new URL(generationEndpoint)
-  url.pathname = '/v1/api/result'
-  url.search = ''
-  url.searchParams.set('id', taskId)
-  return url.toString()
-}
-
-function grsAiDataCandidates(source: unknown) {
-  if (!source || typeof source !== 'object') return null
-  const root = source as Record<string, unknown>
-  const data = root.data && typeof root.data === 'object' ? (root.data as Record<string, unknown>) : null
-  return data ? [root, data] : [root]
-}
-
 function stringValue(source: Record<string, unknown>, keys: string[]) {
   for (const key of keys) {
     const value = source[key]
@@ -992,103 +921,6 @@ function stringValue(source: Record<string, unknown>, keys: string[]) {
     if (typeof value === 'number') return String(value)
   }
   return undefined
-}
-
-function firstGrsAiImageUrl(source: unknown): string | undefined {
-  const candidates = grsAiDataCandidates(source)
-  if (!candidates) return undefined
-
-  for (const data of candidates) {
-    const direct = stringValue(data, ['url', 'imageUrl', 'image_url', 'originUrl', 'origin_url', 'output', 'outputUrl', 'output_url'])
-    if (direct) return direct
-
-    const arrays = ['results', 'images', 'urls', 'outputs']
-    for (const key of arrays) {
-      const items = Array.isArray(data[key]) ? data[key] : []
-      const first = items[0]
-      if (typeof first === 'string') return first
-      if (first && typeof first === 'object') {
-        const item = first as Record<string, unknown>
-        const url = stringValue(item, ['url', 'imageUrl', 'image_url', 'originUrl', 'origin_url', 'outputUrl', 'output_url'])
-        if (url) return url
-      }
-    }
-  }
-
-  return undefined
-}
-
-function grsAiTaskId(source: unknown) {
-  const candidates = grsAiDataCandidates(source)
-  if (!candidates) return undefined
-  for (const data of candidates) {
-    const id = stringValue(data, ['id', 'taskId', 'task_id', 'jobId', 'job_id', 'requestId', 'request_id', 'traceId', 'trace_id'])
-    if (id) return id
-  }
-  return undefined
-}
-
-function grsAiStatus(source: unknown) {
-  const candidates = grsAiDataCandidates(source)
-  if (!candidates) return undefined
-  for (const data of candidates) {
-    const status = stringValue(data, ['status', 'state'])
-    if (status) return status
-  }
-  return undefined
-}
-
-function grsAiErrorMessage(source: unknown) {
-  const candidates = grsAiDataCandidates(source)
-  if (!candidates) return undefined
-  const status = grsAiStatus(source)?.toLowerCase()
-  const hasResult = Boolean(grsAiTaskId(source) || firstGrsAiImageUrl(source))
-  const successfulStatuses = new Set(['queued', 'pending', 'processing', 'running', 'succeeded', 'success', 'done'])
-  const successfulMessages = new Set(['success', 'succeeded', 'ok', '成功'])
-  const genericFailureReasons = new Set(['error', 'failed', 'failure', 'unknown error'])
-
-  for (const data of candidates) {
-    const error = data.error
-    if (error && typeof error === 'object') {
-      const nested = stringValue(error as Record<string, unknown>, ['message', 'msg', 'error', 'reason', 'detail'])
-      if (nested) return nested
-    }
-
-    const explicitError = stringValue(data, ['error', 'detail', 'reason'])
-    if (
-      explicitError &&
-      !successfulMessages.has(explicitError.trim().toLowerCase()) &&
-      !genericFailureReasons.has(explicitError.trim().toLowerCase())
-    ) {
-      return explicitError
-    }
-
-    const message = stringValue(data, ['message', 'msg'])
-    if (!message || successfulMessages.has(message.trim().toLowerCase())) continue
-
-    const code = stringValue(data, ['code'])
-    if (code && code !== '0' && code !== '200') return message
-    if (status === 'failed' || status === 'error') return message
-    if (!code && !hasResult && (!status || !successfulStatuses.has(status))) return message
-  }
-  return undefined
-}
-
-function grsAiFailureMessage(source: unknown) {
-  const status = grsAiStatus(source)?.toLowerCase()
-  if (status !== 'failed' && status !== 'error') return undefined
-
-  const candidates = grsAiDataCandidates(source) || []
-  const failureReason = candidates
-    .map((data) => stringValue(data, ['failure_reason', 'failureReason']))
-    .find(Boolean)
-    ?.toLowerCase()
-  const reason = grsAiErrorMessage(source)
-  if (reason) return `GrsAI 生成失败：${reason}`
-  if (failureReason === 'input_moderation') return 'GrsAI 生成失败：提示词或参考图未通过内容审核'
-  if (failureReason === 'output_moderation') return 'GrsAI 生成失败：生成结果未通过内容审核'
-  if (failureReason === 'error') return 'GrsAI 生成失败：上游服务临时错误，请重新生成'
-  return `GrsAI 生成失败：${failureReason || '未知错误'}`
 }
 
 class UpstreamHttpError extends Error {
@@ -1148,7 +980,7 @@ function parseJsonLikeResponse(text: string) {
   try {
     return JSON.parse(trimmed)
   } catch {
-    // Some GrsAI responses are returned as server-sent events:
+    // Some upstream APIs return server-sent events:
     // data: {"status":"succeeded","results":[...]}
   }
 
@@ -1219,7 +1051,7 @@ async function getJson(endpoint: string, headers: Record<string, string>, resour
   return json
 }
 
-function shouldInlineGrsAiReference(imageUrl: string) {
+function shouldInlineReferenceImage(imageUrl: string) {
   if (imageUrl.startsWith('data:image/')) return false
   if (imageUrl.startsWith('/')) return true
 
@@ -1246,7 +1078,7 @@ function validateReferenceImage(image: { buffer: Buffer; mediaType: string }, in
   }
 }
 
-async function prepareGrsAiReferenceImages(imageUrls: string[], maxImages: number) {
+async function prepareReferenceImages(imageUrls: string[], maxImages: number) {
   if (imageUrls.length > maxImages) {
     throw new UpstreamHttpError(`当前模型最多支持 ${maxImages} 张参考图，现已连接 ${imageUrls.length} 张。`, 400)
   }
@@ -1260,7 +1092,7 @@ async function prepareGrsAiReferenceImages(imageUrls: string[], maxImages: numbe
         if (totalBytes > maxTotalReferenceImageBytes) throw new UpstreamHttpError('参考图总大小超过 48 MB，请减少图片或先压缩。', 400)
         return imageUrl
       }
-      if (!shouldInlineGrsAiReference(imageUrl)) return imageUrl
+      if (!shouldInlineReferenceImage(imageUrl)) return imageUrl
       const image = await loadImageBuffer(imageUrl)
       validateReferenceImage(image, index)
       totalBytes += image.buffer.length
@@ -1270,265 +1102,9 @@ async function prepareGrsAiReferenceImages(imageUrls: string[], maxImages: numbe
   )
 }
 
-async function requestGrsAiImage(config: ApiConfig, prompt: string, referenceImageUrls: string[] = []) {
-  const modelSelection = normalizeGrsAiModel(config.model)
-  const modelConfig = findGrsAiModel(modelSelection) ?? findGrsAiModel(defaultGrsAiModel)
-  const model = modelConfig?.value ?? 'gpt-image-2'
-  const family = modelConfig?.family ?? 'gpt-image'
-  const endpoint = normalizeGrsAiEndpoint(config.endpoint)
-  const headers: Record<string, string> = config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}
-  const outputSize = family === 'gpt-image'
-    ? gptImageSizeFromSize(config.size, modelConfig?.imageSize)
-    : aspectRatioFromSize(config.size)
-  validateGrsAiOutputSize(family, outputSize)
-  const maxReferenceImages = family === 'gpt-image' ? 16 : 14
-  const preparedImages = await prepareGrsAiReferenceImages(referenceImageUrls, maxReferenceImages)
-  const payload: Record<string, unknown> = {
-    model,
-    prompt,
-    images: preparedImages,
-    aspectRatio: outputSize,
-    replyType: 'json',
-  }
-
-  if (modelConfig?.family === 'nano-banana') {
-    payload.imageSize = modelConfig.imageSize
-  }
-
-  let created: unknown
-  try {
-    created = await postJson(endpoint, headers, payload)
-  } catch (error) {
-    const message = error instanceof Error ? error.message : '图像接口请求失败'
-    const detailedMessage = `${message}（模型 ${model}，输出 ${outputSize}，参考图 ${preparedImages.length} 张）`
-    if (error instanceof UpstreamHttpError) throw new UpstreamHttpError(detailedMessage, error.statusCode)
-    throw new Error(detailedMessage)
-  }
-  const createdFailure = grsAiFailureMessage(created)
-  if (createdFailure) throw new Error(createdFailure)
-
-  const createdError = grsAiErrorMessage(created)
-  if (createdError) throw new Error(createdError)
-
-  const directUrl = firstGrsAiImageUrl(created)
-  if (directUrl) return { data: [{ url: directUrl }], grsai: created }
-
-  const taskId = grsAiTaskId(created)
-  if (!taskId) throw new Error(`GrsAI returned no image URL. Response: ${compactJson(created)}`)
-
-  for (let index = 0; index < 30; index += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 3000))
-    const result = await getJson(grsAiResultEndpoint(endpoint, taskId), headers)
-    const resultFailure = grsAiFailureMessage(result)
-    if (resultFailure) throw new Error(resultFailure)
-
-    const resultError = grsAiErrorMessage(result)
-    if (resultError) throw new Error(resultError)
-
-    const url = firstGrsAiImageUrl(result)
-    if (url) return { data: [{ url }], grsai: result }
-
-    const status = grsAiStatus(result)
-    if (status === 'failed' || status === 'error') throw new Error('GrsAI generation failed.')
-  }
-
-  throw new Error('GrsAI generation timed out. Please try again later.')
-}
-
 function referenceImageUrlsFromBody(body: { referenceImageUrl?: string; referenceImageUrls?: string[] }) {
   if (Array.isArray(body.referenceImageUrls)) return body.referenceImageUrls.filter((url): url is string => typeof url === 'string' && Boolean(url))
   return body.referenceImageUrl ? [body.referenceImageUrl] : []
-}
-
-function openAiEditEndpoint(endpoint: string) {
-  if (endpoint.includes('/images/generations')) return endpoint.replace('/images/generations', '/images/edits')
-  return endpoint
-}
-
-const change2ProModelsEndpoint = 'https://api.change2pro.com/v1/models'
-
-function isImageGenerationModel(modelId: string) {
-  const id = modelId.trim().toLowerCase().replaceAll('_', '-').replaceAll('.', '-')
-  return [
-    /gpt-?image/,
-    /nano-?banana/,
-    /grok.*(?:image|imagine)/,
-    /gemini.*image/,
-    /(^|-)imagen(?:-|$)/,
-    /(^|-)image2(?:-|$)/,
-    /(^|-)dall-?e(?:-|$)/,
-    /(^|-)flux(?:-|$)/,
-    /(^|-)seedream(?:-|$)/,
-    /qwen-?image/,
-    /(^|-)recraft(?:-|$)/,
-    /(^|-)ideogram(?:-|$)/,
-  ].some((pattern) => pattern.test(id))
-}
-
-function change2ProSupportsImageSize(model: string) {
-  const value = model.trim().toLowerCase().replaceAll('_', '-').replaceAll('.', '-')
-  return /^(gpt-?image-?2(?:-vip)?|nano-?banana-?2|nano-?banana-?pro|gemini-3-1-flash-image-preview|gemini-3-pro-image-preview)$/.test(value)
-}
-
-function isChange2ProGeminiImageModel(model: string) {
-  const value = model.trim().toLowerCase()
-  return value === 'gemini-3.1-flash-image-preview' || value === 'gemini-3-pro-image-preview'
-}
-
-function change2ProOutputSize(config: ApiConfig) {
-  if (!change2ProSupportsImageSize(config.model)) return config.size
-  return gptImageSizeFromSize(config.size, config.imageSize ?? '1K')
-}
-
-function change2ProGeminiEndpoint(endpoint: string, model: string) {
-  const url = new URL(endpoint)
-  const basePath = url.pathname
-    .replace(/\/v1beta(?:\/.*)?$/, '')
-    .replace(/\/v1(?:\/.*)?$/, '')
-    .replace(/\/$/, '')
-
-  url.pathname = `${basePath}/v1beta/models/${encodeURIComponent(model)}:generateContent`
-  url.search = ''
-  return url.toString()
-}
-
-function change2ProGeminiImageFromResponse(source: unknown) {
-  if (!source || typeof source !== 'object') throw new Error('Gemini 接口没有返回可识别的内容。')
-  const root = source as Record<string, unknown>
-  const candidates = Array.isArray(root.candidates) ? root.candidates : []
-
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== 'object') continue
-    const content = (candidate as Record<string, unknown>).content
-    if (!content || typeof content !== 'object') continue
-    const parts = Array.isArray((content as Record<string, unknown>).parts)
-      ? ((content as Record<string, unknown>).parts as unknown[])
-      : []
-
-    for (const part of parts) {
-      if (!part || typeof part !== 'object') continue
-      const item = part as Record<string, unknown>
-      const inlineData = (item.inlineData ?? item.inline_data) as Record<string, unknown> | undefined
-      const data = typeof inlineData?.data === 'string' ? inlineData.data : ''
-      if (data) {
-        const mimeType = typeof inlineData?.mimeType === 'string'
-          ? inlineData.mimeType
-          : typeof inlineData?.mime_type === 'string'
-            ? inlineData.mime_type
-            : 'image/png'
-        return { data: [{ b64_json: data.startsWith('data:image/') ? data : `data:${mimeType};base64,${data}` }] }
-      }
-
-      const fileData = (item.fileData ?? item.file_data) as Record<string, unknown> | undefined
-      const fileUri = typeof fileData?.fileUri === 'string'
-        ? fileData.fileUri
-        : typeof fileData?.file_uri === 'string'
-          ? fileData.file_uri
-          : ''
-      if (fileUri) return { data: [{ url: fileUri }] }
-    }
-  }
-
-  const promptFeedback = root.promptFeedback && typeof root.promptFeedback === 'object'
-    ? knownErrorText(root.promptFeedback)
-    : undefined
-  throw new Error(promptFeedback || 'Gemini 接口已响应，但没有返回图片；请检查内容审核结果或模型权限。')
-}
-
-async function requestChange2ProGeminiImage(
-  config: ApiConfig,
-  prompt: string,
-  referenceImageUrls: string[],
-  maskUrl?: string,
-) {
-  const imageUrls = maskUrl ? [...referenceImageUrls, maskUrl] : referenceImageUrls
-  if (imageUrls.length > 14) throw new UpstreamHttpError('当前模型最多支持 14 张输入图片。', 400)
-
-  const imageParts = await Promise.all(
-    imageUrls.map(async (imageUrl, index) => {
-      const image = await loadImageBuffer(imageUrl)
-      validateReferenceImage(image, index)
-      return {
-        inlineData: {
-          mimeType: image.mediaType,
-          data: image.buffer.toString('base64'),
-        },
-      }
-    }),
-  )
-  const endpoint = change2ProGeminiEndpoint(config.endpoint, config.model)
-  const payload = {
-    contents: [
-      {
-        role: 'user',
-        parts: [{ text: prompt }, ...imageParts],
-      },
-    ],
-    generationConfig: {
-      responseModalities: ['TEXT', 'IMAGE'],
-      imageConfig: {
-        aspectRatio: aspectRatioFromSize(config.size),
-        imageSize: config.imageSize ?? '1K',
-      },
-    },
-  }
-  const result = await postJson(endpoint, { 'x-goog-api-key': config.apiKey.trim() }, payload)
-  return change2ProGeminiImageFromResponse(result)
-}
-
-function change2ProModelsFromResponse(source: unknown) {
-  if (!source || typeof source !== 'object') return []
-  const root = source as Record<string, unknown>
-  const entries = Array.isArray(root.data)
-    ? root.data
-    : Array.isArray(root.models)
-      ? root.models
-      : []
-
-  return entries
-    .map((entry) => {
-      if (typeof entry === 'string') return { id: entry }
-      if (!entry || typeof entry !== 'object') return null
-      const item = entry as Record<string, unknown>
-      const id = typeof item.id === 'string' ? item.id.trim() : ''
-      const ownedBy = typeof item.owned_by === 'string' ? item.owned_by : undefined
-      return id ? { id, ownedBy } : null
-    })
-    .filter((entry): entry is { id: string; ownedBy: string | undefined } => Boolean(entry?.id))
-    .filter((entry) => isImageGenerationModel(entry.id))
-    .sort((left, right) => left.id.localeCompare(right.id, 'en'))
-}
-
-async function requestChange2ProModelList(apiKey: string) {
-  if (!apiKey.trim()) throw new UpstreamHttpError('请先填写 Change2Pro API Key。', 400)
-
-  let response: Response
-  try {
-    response = await fetchUpstream(change2ProModelsEndpoint, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${apiKey.trim()}` },
-    })
-  } catch (error) {
-    throw new Error(formatUpstreamFetchError(error, change2ProModelsEndpoint, '模型列表'))
-  }
-
-  const text = await response.text()
-  const json = parseJsonLikeResponse(text)
-  if (!response.ok) {
-    const detail = knownErrorText(json)
-    throw new UpstreamHttpError(
-      detail
-        ? `Change2Pro 模型列表读取失败（${response.status}）：${detail}`
-        : `Change2Pro 模型列表读取失败（${response.status} ${response.statusText}）。`,
-      response.status,
-    )
-  }
-
-  const models = change2ProModelsFromResponse(json)
-  if (!models.length) {
-    throw new UpstreamHttpError('当前 Key 没有返回可识别的生图模型，请确认该 Key 所属分组包含图像能力。', 400)
-  }
-  return { models }
 }
 
 const apiMartModelConfigs: Record<
@@ -1561,12 +1137,6 @@ const apiMartModelConfigs: Record<
     defaultResolution: '1K',
     // Website safety limit, not an upstream image count constraint.
     maxReferenceImages: 14,
-  },
-  'gpt-image-2': {
-    label: 'GPT Image 2',
-    resolutions: ['1K', '2K', '4K'],
-    defaultResolution: '1K',
-    maxReferenceImages: 16,
   },
   'gpt-image-2.5-flare': {
     label: 'GPT Image 2.5 Flare',
@@ -1877,11 +1447,30 @@ function apiMartResolution(model: string, requested?: ImageResolutionTier) {
   return model.startsWith('gpt-image-') ? resolution.toLowerCase() : resolution
 }
 
-async function requestApiMartImage(config: ApiConfig, prompt: string, referenceImageUrls: string[]) {
+async function readApiMartImageTask(config: ApiConfig, taskId: string) {
+  const isMidjourney = Boolean(apiMartModelConfigs[config.model]?.midjourneyVersion)
+  const taskEndpoint = isMidjourney
+    ? apiMartSiblingEndpoint(config.endpoint.trim(), `midjourney/${encodeURIComponent(taskId)}`)
+    : apiMartTaskEndpoint(config.endpoint.trim(), taskId)
+  const result = await getJson(taskEndpoint, { Authorization: `Bearer ${config.apiKey.trim()}` })
+  const status = apiMartTaskStatus(result)
+  if (['failed', 'failure', 'cancelled', 'canceled'].includes(status || '')) {
+    return { status: 'failed', error: `API Mart 生成失败：${apiMartTaskError(result) || status}` }
+  }
+  if (isMidjourney && status === 'modal') {
+    return { status: 'failed', error: `API Mart Midjourney 任务需要额外参数（任务 ${taskId}）：${apiMartTaskError(result) || '请检查提示词中的操作参数。'}` }
+  }
+  const completed = status === 'completed' || status === 'success'
+  const imageUrl = isMidjourney ? apiMartMidjourneyImageUrl(result) : apiMartImageUrl(result)
+  if (imageUrl && (!isMidjourney || completed)) return { status: 'completed', imageUrl, result }
+  return completed ? { status: 'failed', error: 'API Mart 任务已完成，但响应中没有找到图片地址。' } : { status: 'pending' }
+}
+
+async function requestApiMartImage(config: ApiConfig, prompt: string, referenceImageUrls: string[], edit?: { maskUrl?: string; workSize?: PixelSize; submitOnly?: boolean }) {
   if (!config.apiKey?.trim()) throw new UpstreamHttpError('请先填写 API Mart API Key。', 400)
   // Accept older clients/projects without sending the retired family ID upstream.
   if (config.model === 'gpt-image-2.6') config = { ...config, model: 'gpt-image-2.6-flare' }
-  const modelConfig = apiMartModelConfigs[config.model]
+  const modelConfig = Object.hasOwn(apiMartModelConfigs, config.model) && apiMartModelConfigs[config.model]
   if (!modelConfig) throw new UpstreamHttpError('当前 API Mart 模型不在网站内置的可选列表中。', 400)
 
   if (referenceImageUrls.length > modelConfig.maxReferenceImages) {
@@ -1914,10 +1503,18 @@ async function requestApiMartImage(config: ApiConfig, prompt: string, referenceI
       preparedImages.push(await uploadApiMartReferenceImage(config.endpoint.trim(), config.apiKey.trim(), imageUrl, index, false))
     }
   } else {
-    preparedImages.push(...await prepareGrsAiReferenceImages(referenceImageUrls, modelConfig.maxReferenceImages))
+    preparedImages.push(...await prepareReferenceImages(referenceImageUrls, modelConfig.maxReferenceImages))
   }
   if (modelConfig.defaultQuality) payload.quality = modelConfig.defaultQuality
   if (preparedImages.length) payload.image_urls = preparedImages
+  if (edit?.maskUrl && preparedImages.length && /^gpt-image-2\.6-(flare|sunburst)$/.test(config.model)) {
+    payload.mask_url = shouldInlineReferenceImage(edit.maskUrl) ? (await prepareReferenceImages([edit.maskUrl], 1))[0] : edit.maskUrl
+    if (edit.workSize) {
+      payload.size = `${edit.workSize.width}x${edit.workSize.height}`
+      delete payload.resolution
+      payload.output_format = 'png'
+    }
+  }
 
   const headers = { Authorization: `Bearer ${config.apiKey.trim()}` }
   let created: unknown
@@ -1940,28 +1537,15 @@ async function requestApiMartImage(config: ApiConfig, prompt: string, referenceI
     if (reason) throw new Error(`API Mart 生成失败：${reason}`)
     throw new Error(`API Mart 已响应，但没有返回任务 ID。响应：${compactJson(created)}`)
   }
+  if (edit?.submitOnly) return { requestId: taskId }
 
-  const taskEndpoint = isMidjourney
-    ? apiMartSiblingEndpoint(config.endpoint.trim(), `midjourney/${encodeURIComponent(taskId)}`)
-    : apiMartTaskEndpoint(config.endpoint.trim(), taskId)
   // Relax jobs can queue longer; never resubmit a billed generation while polling.
   const pollAttempts = isMidjourney ? 240 : 120
   for (let index = 0; index < pollAttempts; index += 1) {
     await new Promise((resolve) => setTimeout(resolve, isMidjourney ? 3000 : index === 0 ? 1000 : 2500))
-    const result = await getJson(taskEndpoint, headers)
-    const status = apiMartTaskStatus(result)
-    if (status === 'failed' || status === 'failure' || status === 'cancelled' || status === 'canceled') {
-      throw new Error(`API Mart 生成失败：${apiMartTaskError(result) || status}`)
-    }
-    if (isMidjourney && status === 'modal') {
-      throw new Error(`API Mart Midjourney 任务需要额外参数（任务 ${taskId}）：${apiMartTaskError(result) || '请检查提示词中的操作参数。'}`)
-    }
-    const completed = status === 'completed' || status === 'success'
-    const imageUrl = imageUrlFromResponse(result)
-    if (imageUrl && (!isMidjourney || completed)) return { data: [{ url: imageUrl }], apimart: result }
-    if (completed) {
-      throw new Error('API Mart 任务已完成，但响应中没有找到图片地址。')
-    }
+    const task = await readApiMartImageTask(config, taskId)
+    if (task.error) throw new Error(task.error)
+    if (task.imageUrl) return { data: [{ url: task.imageUrl }], apimart: task.result }
   }
 
   throw new Error(isMidjourney
@@ -1978,7 +1562,7 @@ async function uploadApiMartReferenceImage(
 ) {
   const normalizedImageUrl = imageUrl.trim()
   const isApiMartAssetUrl = /^asset:\/\//i.test(normalizedImageUrl)
-  const isPublicHttpUrl = /^https?:\/\//i.test(normalizedImageUrl) && !shouldInlineGrsAiReference(normalizedImageUrl)
+  const isPublicHttpUrl = /^https?:\/\//i.test(normalizedImageUrl) && !shouldInlineReferenceImage(normalizedImageUrl)
   if (isApiMartAssetUrl && !allowAssetUrl) {
     throw new UpstreamHttpError(`参考图 ${index + 1} 为私有素材地址，此图像模型仅支持公网图片网址，请重新上传原图。`, 400)
   }
@@ -2013,7 +1597,7 @@ async function uploadApiMartReferenceImage(
   if (!json || typeof json !== 'object') throw new Error(`API Mart 未返回参考图 ${index + 1} 的上传地址。`)
   const uploadedUrl = stringValue(json as Record<string, unknown>, ['url', 'image_url', 'imageUrl'])
   if (!uploadedUrl) throw new Error(`API Mart 未返回参考图 ${index + 1} 的上传地址。`)
-  if (!allowAssetUrl && (!/^https?:\/\//i.test(uploadedUrl) || shouldInlineGrsAiReference(uploadedUrl))) {
+  if (!allowAssetUrl && (!/^https?:\/\//i.test(uploadedUrl) || shouldInlineReferenceImage(uploadedUrl))) {
     throw new Error(`API Mart 未返回参考图 ${index + 1} 的公网 HTTP(S) 网址，请重新上传图片。`)
   }
   return uploadedUrl
@@ -2040,7 +1624,7 @@ async function uploadApiMartReferenceVideo(
 ) {
   const normalizedVideoUrl = videoUrl.trim()
   const isApiMartAssetUrl = /^asset:\/\//i.test(normalizedVideoUrl)
-  const isPublicHttpUrl = /^https?:\/\//i.test(normalizedVideoUrl) && !shouldInlineGrsAiReference(normalizedVideoUrl)
+  const isPublicHttpUrl = /^https?:\/\//i.test(normalizedVideoUrl) && !shouldInlineReferenceImage(normalizedVideoUrl)
   if (isApiMartAssetUrl || isPublicHttpUrl) return normalizedVideoUrl
 
   const video = await loadMediaBuffer(normalizedVideoUrl)
@@ -2218,68 +1802,10 @@ async function requestApiMartVideo(
 async function proxyImageGeneration(body: { config?: ApiConfig; prompt?: string; referenceImageUrl?: string; referenceImageUrls?: string[]; maskUrl?: string }) {
   const config = body.config
   const prompt = body.prompt?.trim()
-  const referenceImageUrls = referenceImageUrlsFromBody(body)
-  const firstReferenceImageUrl = referenceImageUrls[0]
-  if (config?.mode === 'grsai' && prompt) return requestGrsAiImage(config, prompt, referenceImageUrls)
-
-  if (!config) throw new Error('缺少 API 配置')
-  if (!prompt) throw new Error('缺少提示词')
-  if (config.mode === 'mock') throw new Error('当前仍是本地模拟模式，请在 API 设置中选择可用接口')
-  if (!config.endpoint?.trim()) throw new Error('请先填写 API Endpoint')
-  if (config.mode === 'apimart') {
-    return requestApiMartImage(config, prompt, referenceImageUrls)
-  }
-  if (config.mode === 'change2pro' && isChange2ProGeminiImageModel(config.model)) {
-    return requestChange2ProGeminiImage(config, prompt, referenceImageUrls, body.maskUrl)
-  }
-
-  if (config.mode !== 'change2pro') throw new UpstreamHttpError('当前 API 模式不支持此图像请求。', 400)
-
-  const endpoint = firstReferenceImageUrl ? openAiEditEndpoint(config.endpoint.trim()) : config.endpoint.trim()
-  const headers: Record<string, string> = config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}
-  const outputSize = config.mode === 'change2pro' ? change2ProOutputSize(config) : config.size
-  let requestBody: string | FormData
-
-  if (firstReferenceImageUrl) {
-    const image = await loadImageBuffer(firstReferenceImageUrl)
-    validateReferenceImage(image, 0)
-    const form = new FormData()
-    form.append('model', config.model)
-    form.append('prompt', prompt)
-    form.append('size', outputSize)
-    form.append('n', '1')
-    form.append('image', new Blob([image.buffer], { type: image.mediaType }), `reference${image.extension}`)
-    if (body.maskUrl) {
-      const mask = await loadImageBuffer(body.maskUrl)
-      validateReferenceImage(mask, 0)
-      form.append('mask', new Blob([mask.buffer], { type: mask.mediaType }), `mask${mask.extension}`)
-    }
-    requestBody = form
-  } else {
-    headers['Content-Type'] = 'application/json'
-    const upstreamBody = { model: config.model, prompt, size: outputSize, n: 1 }
-    requestBody = JSON.stringify(upstreamBody)
-  }
-
-  let response: Response
-  try {
-    response = await fetchUpstream(endpoint, {
-      method: 'POST',
-      headers,
-      body: requestBody,
-    })
-  } catch (error) {
-    throw new Error(formatUpstreamFetchError(error, endpoint))
-  }
-
-  const text = await response.text()
-  const json = parseJsonLikeResponse(text)
-
-  if (!response.ok) {
-    throw new UpstreamHttpError(httpFailureMessage(json, response.status, response.statusText), response.status)
-  }
-
-  return json
+  if (!config || config.mode !== 'apimart') throw new UpstreamHttpError('请选择可用的 API Mart 生图配置。', 400)
+  if (!prompt) throw new UpstreamHttpError('请先填写提示词。', 400)
+  if (!config.endpoint?.trim()) throw new UpstreamHttpError('请先填写 API Mart Endpoint。', 400)
+  return requestApiMartImage(config, prompt, referenceImageUrlsFromBody(body), body.maskUrl ? { maskUrl: body.maskUrl } : undefined)
 }
 
 async function proxyVideoGeneration(body: {
@@ -2303,24 +1829,6 @@ async function proxyVideoGeneration(body: {
 
 function localImageLibraryPlugin(): Plugin {
   const configureApiServer = (server: Pick<ViteDevServer, 'middlewares'>) => {
-      server.middlewares.use('/api/change2pro/models', async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
-        if (req.method !== 'POST') {
-          next()
-          return
-        }
-
-        try {
-          const body = JSON.parse(await readBody(req)) as { apiKey?: string }
-          const result = await requestChange2ProModelList(body.apiKey || '')
-          sendJson(res, 200, result)
-        } catch (error) {
-          const statusCode = error instanceof UpstreamHttpError ? error.statusCode : 500
-          sendJson(res, statusCode, {
-            error: error instanceof Error ? error.message : 'Change2Pro 模型列表读取失败',
-          })
-        }
-      })
-
       server.middlewares.use('/api/images/reverse-prompt', async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
         if (req.method !== 'POST') return next()
         if (!consumeGenerationQuota(req)) {
@@ -2372,6 +1880,37 @@ function localImageLibraryPlugin(): Plugin {
           sendJson(res, statusCode, {
             error: error instanceof Error ? error.message : '生成视频失败',
           })
+        }
+      })
+
+      server.middlewares.use('/api/outpaint/apimart', async (req, res, next) => {
+        const op = req.url?.split('?')[0]
+        if (op !== '/submit' && op !== '/status') return next()
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'POST') return sendJson(res, 405, { error: '仅支持 POST 请求。' })
+        try {
+          if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) throw new UpstreamHttpError('请从画布发起扩图请求。', 403)
+          const body = JSON.parse(await readBody(req))
+          const config: ApiConfig = body.config
+          if (config?.mode !== 'apimart' || !config.apiKey?.trim() || !config.endpoint?.trim()) throw new UpstreamHttpError('请在顶部 API 设置中配置 API Mart。', 400)
+          if (op === '/submit') {
+            if (typeof body.prompt !== 'string' || !body.prompt.trim() || !/^gpt-image-2\.6-(flare|sunburst)$/.test(config.model) ||
+                !body.workSize || !workSizeAllowed(body.workSize) || !/^data:image\/(png|webp);base64,/.test(body.referenceImageUrl) ||
+                !/^data:image\/png;base64,/.test(body.maskUrl)) throw new UpstreamHttpError('扩图的原图、蒙版或尺寸无效。', 400)
+            if (!consumeGenerationQuota(req)) throw new UpstreamHttpError('请求过于频繁，请稍后重试。', 429)
+            const created = await requestApiMartImage(config, body.prompt, [body.referenceImageUrl], { maskUrl: body.maskUrl, workSize: body.workSize, submitOnly: true })
+            return sendJson(res, 200, created.requestId ? { requestId: created.requestId } : { imageUrl: created.data?.[0]?.url })
+          }
+          if (typeof body.requestId !== 'string' || !/^[\w-]{1,160}$/.test(body.requestId)) throw new UpstreamHttpError('扩图任务编号无效。', 400)
+          const result = await getJson(apiMartTaskEndpoint(config.endpoint, body.requestId), { Authorization: `Bearer ${config.apiKey.trim()}` })
+          const status = apiMartTaskStatus(result), imageUrl = apiMartImageUrl(result)
+          if (['failed', 'failure', 'cancelled', 'canceled'].includes(status || '')) {
+            return sendJson(res, 200, { status: 'failed', error: apiMartTaskError(result) || '扩图任务失败。' })
+          }
+          if (!imageUrl && ['completed', 'success'].includes(status || '')) return sendJson(res, 200, { status: 'failed', error: '任务已结束，服务未返回图像。' })
+          sendJson(res, 200, imageUrl ? { status: 'completed', imageUrl } : { status: 'pending' })
+        } catch (error) {
+          sendJson(res, error instanceof UpstreamHttpError ? error.statusCode : 502, { error: error instanceof Error ? error.message : '读取扩图服务失败。' })
         }
       })
 
@@ -2860,7 +2399,33 @@ function localImageLibraryPlugin(): Plugin {
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), model3DAssetsPlugin(), localImageLibraryPlugin(), layerSplitPlugin({ readBody, sendJson, fetchUpstream, loadImageBuffer, consumeGenerationQuota }), upscalePlugin({ readBody, sendJson, fetchUpstream, consumeGenerationQuota })],
+  plugins: [
+    react(), model3DAssetsPlugin(), localImageLibraryPlugin(),
+    layerSplitPlugin({
+      readBody, sendJson, fetchUpstream, loadImageBuffer, consumeGenerationQuota, imageModels: apiMartModelConfigs,
+      async submitMart(config, prompt, refs, maskUrl) {
+        try {
+          const result = await requestApiMartImage(config, prompt, refs, { maskUrl, submitOnly: true })
+          return result.requestId ? { requestId: result.requestId } : { imageUrl: result.data?.[0]?.url }
+        } catch (error) {
+          throw new LayerSplitError(error instanceof Error ? error.message : 'API Mart 补全提交失败。', error instanceof UpstreamHttpError ? error.statusCode : 502)
+        }
+      },
+      async readMart(config, id) {
+        try {
+          const { status, error, imageUrl } = await readApiMartImageTask(config, id)
+          return { status, error, imageUrl }
+        } catch (error) {
+          throw new LayerSplitError(error instanceof Error ? error.message : '读取 API Mart 任务失败。', error instanceof UpstreamHttpError ? error.statusCode : 502)
+        }
+      },
+    }),
+    upscalePlugin({ readBody, sendJson, fetchUpstream, consumeGenerationQuota }),
+    falImagePlugin({
+      readBody, sendJson, fetchUpstream, consumeGenerationQuota,
+      prepareReferences: prepareReferenceImages, aspectRatioFromSize, models: apiMartModelConfigs,
+    }),
+  ],
   resolve: { dedupe: ['react', 'react-dom'] },
   optimizeDeps: { include: ['react', 'react-dom', 'react-dom/client', 'react/jsx-runtime', 'react/jsx-dev-runtime'] },
   server: {

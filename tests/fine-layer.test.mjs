@@ -9,9 +9,9 @@ import ts from 'typescript'
 import { createCanvas, Image, ImageData } from '@napi-rs/canvas'
 import { initializeCanvas, writePsd, readPsd } from 'ag-psd'
 import { createLayerSplitService } from '../server/layerSplitPlugin.ts'
-import { createFineDocument, extractFineElement, maskCanvas, readMask, patchRasterLayer, rasterLayerCanvas, mapFineDraftImages, emptyFineDraft, undoLayerFill } from '../src/fineLayerDocument.ts'
+import { createFineDocument, extractFineElement, imageCanvas, maskCanvas, readMask, prepareFillInputs, patchRasterLayer, rasterLayerCanvas, mapFineDraftImages, emptyFineDraft, undoLayerFill } from '../src/fineLayerDocument.ts'
 import { buildLayerPsd, renderLayerDocument } from '../src/layerDocument.ts'
-import { collectFineTask } from '../src/layerSplitClient.ts'
+import { collectFineTask, submitFineFill } from '../src/layerSplitClient.ts'
 
 globalThis.document = { createElement: () => createCanvas(1, 1) }
 globalThis.Image = Image
@@ -32,9 +32,9 @@ const generated = createCanvas(width, height)
 generated.getContext('2d').fillStyle = '#ffeedd'; generated.getContext('2d').fillRect(0, 0, width, height)
 const generatedUrl = generated.toDataURL('image/png')
 const rgba = canvas => canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data
-async function harness(responses) {
+async function harness(responses, options = {}) {
   const calls = [], cacheDir = await mkdtemp(path.join(tmpdir(), 'fine-layer-'))
-  const service = createLayerSplitService({ cacheDir,
+  const service = createLayerSplitService({ cacheDir, ...options,
     loadImageBuffer: async url => ({ buffer: Buffer.from(url.split(',')[1], 'base64'), mediaType: 'image/png' }),
     fetchUpstream: async (url, init) => {
       calls.push({ url, ...init, body: init.body ? JSON.parse(init.body) : undefined })
@@ -74,6 +74,97 @@ test('fill rejects unknown endpoints, missing mask and mismatched sizes before s
   for (const extra of [{ model: 'https://attacker.com' }, { model: 'sam3' }, { maskUrl: '' }, { task: 'whatever' }, { maskUrl: createCanvas(2, 2).toDataURL('image/png') }]) await assert.rejects(h.service.editSubmit({ ...base, ...extra }))
   assert.equal(h.calls.length, 0)
 })
+
+test('fal reference-based fills submit the selected edit endpoint with a guide, native fills use a mask', async () => {
+  const targets = [
+    ['gemini-3-pro-image-preview', 'fal-ai/nano-banana-pro/edit'],
+    ['seedream-5-5', 'bytedance/seedream/v5.5/edit'],
+    ['gpt-image-2.6-sunburst', 'openai/gpt-image-2.6/sunburst/edit'],
+  ]
+  for (const [model, endpoint] of targets) {
+    const native = model.startsWith('gpt-')
+    const h = await harness([{ request_id: 'fal-fill-2345' }], { imageModels: { [model]: { defaultResolution: '2K' } } })
+    assert.deepEqual(await h.service.editSubmit({ apiKey: 'fal-test', task: 'layer', model, imageUrl: sourceUrl, maskUrl, size: '3:2', prompt: '修复边缘' }), { requestId: 'fal-fill-2345', model })
+    const [call] = h.calls
+    assert.equal(call.url, 'https://queue.fal.run/' + endpoint)
+    assert.deepEqual(call.body.image_urls, native ? [sourceUrl] : [sourceUrl, maskUrl])
+    assert.equal(call.body.mask_url, native ? maskUrl : undefined)
+    assert.equal(call.body.prompt.includes('Image 2'), !native)
+    assert.ok(call.body.prompt.includes('修复边缘'))
+  }
+})
+
+test('API Mart fills keep their own model, references, credentials and task id', async () => {
+  const config = { apiKey: 'test-mart', endpoint: 'https://example.invalid/v1/images/generations' }
+  const jobs = [], reads = []
+  const h = await harness([], {
+    imageModels: { 'midjourney-v8.2': {}, 'gpt-image-2.6-flare': {} },
+    submitMart: async (cfg, prompt, refs, mask) => {
+      jobs.push({ cfg, prompt, refs, mask })
+      return mask ? { imageUrl: generatedUrl } : { requestId: 'previous/id' }
+    },
+    readMart: async (cfg, id) => { reads.push({ cfg, id }); return { status: 'completed', imageUrl: generatedUrl } },
+  })
+  const base = { config, apiKey: 'unused', task: 'background', imageUrl: sourceUrl, maskUrl, size: '3:2', prompt: '延续背景' }
+  const model = 'midjourney-v8.2'
+  assert.deepEqual(await h.service.martSubmit({ ...base, model }), { requestId: 'previous/id' })
+  assert.deepEqual(await h.service.martSubmit({ ...base, model: 'gpt-image-2.6-flare' }), { imageUrl: generatedUrl })
+  assert.deepEqual(jobs[0].refs, [sourceUrl, maskUrl]); assert.equal(jobs[0].mask, undefined)
+  assert.deepEqual(jobs[1].refs, [sourceUrl]); assert.equal(jobs[1].mask, maskUrl)
+  assert.deepEqual(jobs[0].cfg, { ...config, mode: 'apimart', model, size: '3:2' })
+  assert.ok(jobs[0].prompt.includes('延续背景'))
+  assert.deepEqual(await h.service.martStatus({ config, model, requestId: 'previous/id' }), { status: 'completed', imageUrl: generatedUrl })
+  assert.equal(reads[0].id, 'previous/id'); assert.equal(reads[0].cfg.model, model)
+  for (const extra of [{ model: 'gpt-image-2' }, { config: undefined }, { config: { ...config, apiKey: '' } }]) {
+    await assert.rejects(h.service.martSubmit({ ...base, model, ...extra }), error => error.statusCode === 400)
+  }
+  assert.equal(jobs.length, 2); assert.equal(h.calls.length, 0)
+})
+
+test('native and reference-guided edits align the padded mask and preserve the original PSD canvas', async () => {
+  const mask = await readMask(maskUrl, width, height), original = { url: sourceUrl, width, height }
+  const fal = await prepareFillInputs(original, mask, { provider: 'fal', model: 'gpt-image-2.5-flare' }, '1:1')
+  assert.equal(fal.size, 'auto'); assert.equal(fal.frame, undefined); assert.equal(fal.imageUrl, sourceUrl)
+  assert.deepEqual(await readMask(fal.maskUrl, width, height), mask)
+  const element = await extractFineElement(sourceUrl, maskUrl, width, height, [], '产品')
+  for (const model of ['gpt-image-2.6-flare', 'gemini-3-pro-image-preview']) {
+    const input = await prepareFillInputs(original, mask, { provider: 'apimart', model }, '1:1')
+    assert.deepEqual(await readMask(input.originalMaskUrl, width, height), mask)
+    const frame = input.frame
+    assert.deepEqual(frame, { width: 24, height: 24, x: 0, y: 4, contentWidth: width, contentHeight: height })
+    const projected = rgba(await imageCanvas(input.maskUrl, frame.width, frame.height, true))
+    for (let y = 0; y < frame.height; y++) for (let x = 0; x < frame.width; x++) {
+      const position = (y * frame.width + x) * 4, value = mask[(y - frame.y) * width + x] ?? 0
+      if (model.startsWith('gpt')) assert.equal(projected[position + 3], 255 - value)
+      else assert.deepEqual([...projected.slice(position, position + 4)], [value, value, value, 255])
+    }
+    // A source patterned by XY catches any lost padding or one-pixel crop offset.
+    const output = createCanvas(frame.width, frame.height), g = output.getContext('2d')
+    g.fillStyle = '#ee35aa'; g.fillRect(0, 0, frame.width, frame.height)
+    g.drawImage(source, frame.x, frame.y)
+    const doc = await createFineDocument(sourceUrl, [element], width, height, output.toDataURL('image/png'), frame)
+    const exposed = await renderLayerDocument({ ...doc, layers: doc.layers.filter(layer => layer.id !== element.id) })
+    assert.equal(exposed.width, width); assert.equal(exposed.height, height); assert.deepEqual(rgba(exposed), pixels.data)
+  }
+})
+
+test('an API Mart receipt resumes on its original service without a fal key or a second submission', async () => {
+  const savedFetch = globalThis.fetch, calls = []
+  const choice = { provider: 'apimart', model: 'seedream-5-5' }, access = { endpoint: 'https://example.invalid/v1/images/generations', apiKey: 'mart-key' }
+  try {
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url, body: JSON.parse(init.body) })
+      return Response.json(url.endsWith('/submit') ? { requestId: 'mart-job' } : { status: 'completed', imageUrl: generatedUrl })
+    }
+    const receipt = await submitFineFill(choice, access, { imageUrl: sourceUrl, maskUrl, size: '3:2', task: 'background', prompt: '' })
+    const task = JSON.parse(JSON.stringify({ ...choice, ...receipt }))
+    assert.equal((await collectFineTask(task, () => {}, undefined, access)).imageUrl, generatedUrl)
+    assert.deepEqual(calls.map(call => call.url), ['/api/layers/apimart/submit', '/api/layers/apimart/status'])
+    for (const { body } of calls) { assert.deepEqual(body.config, access); assert.equal(body.apiKey, undefined); assert.equal(body.model, choice.model) }
+    assert.equal(calls[1].body.requestId, 'mart-job'); assert.equal(task.apiKey, undefined)
+  } finally { globalThis.fetch = savedFetch }
+})
+
 test('queue status uses owner/app without endpoint suffix; errors do not trigger a new paid task', async () => {
   const h = await harness([{ status: 'IN_QUEUE' }, { status: 'COMPLETED' }, { error: 'key-secret failure' }])
   await h.service.status({ apiKey: 'key-secret', requestId: 'task-1234', model: 'sam3' })
@@ -110,7 +201,7 @@ test('GPT may change every pixel upstream, but only the hidden background receiv
   const exposed = rgba(await renderLayerDocument({ ...doc, layers: doc.layers.map(layer => ({ ...layer, visible: layer.id !== element.id })) }))
   const mask = await readMask(maskUrl, width, height), fill = rgba(generated)
   for (let i = 0; i < mask.length; i++) assert.deepEqual(exposed.slice(i * 4, i * 4 + 4), (mask[i] ? fill : pixels.data).slice(i * 4, i * 4 + 4))
-  assert.equal(doc.layers[0].name, '背景补全 · GPT')
+  assert.equal(doc.layers[0].name, '背景补全')
 })
 test('single-layer repair preserves every unselected pixel and leaves the source document immutable', async () => {
   const element = await extractFineElement(sourceUrl, maskUrl, width, height, [], '产品')
@@ -136,7 +227,7 @@ test('precision PSD preserves independent background patch, original-size layers
   for (const layer of doc.layers) bitmaps.set(layer.id, await rasterLayerCanvas(doc, layer.id))
   const psd = readPsd(writePsd(buildLayerPsd(doc, await renderLayerDocument(doc), bitmaps)), { useImageData: true })
   assert.equal(psd.width, width); assert.equal(psd.height, height)
-  assert.deepEqual(psd.children.map(layer => layer.name), ['产品 Logo 原像素', '背景 · 原图像素', '背景补全 · GPT'])
+  assert.deepEqual(psd.children.map(layer => layer.name), ['产品 Logo 原像素', '背景 · 原图像素', '背景补全'])
   assert.equal(psd.children[0].imageData.data[3], 0)
   assert.deepEqual(psd.imageData.data, pixels.data)
 })

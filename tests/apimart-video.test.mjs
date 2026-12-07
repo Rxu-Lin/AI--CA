@@ -34,7 +34,7 @@ function harness(responses = [submitted, completed], byteSizes = {}) {
     'validateReferenceImage', 'supportedReferenceMediaTypes', 'maxReferenceImageBytes',
     'parseDataUrl', 'extensionFromMediaType', 'dataUrlFromImage',
     'uploadApiMartReferenceVideo', 'apiMartUploadVideoEndpoint', 'validateReferenceVideo',
-    'supportedReferenceVideoMediaTypes', 'shouldInlineGrsAiReference', 'isJsonRecord',
+    'supportedReferenceVideoMediaTypes', 'shouldInlineReferenceImage', 'isJsonRecord',
   ], {
     FormData, Blob,
     randomUUID: () => `operation-${++sequence}`,

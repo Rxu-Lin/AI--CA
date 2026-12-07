@@ -1,10 +1,12 @@
 import type { SketchLayer } from './sketchDocument'
+import type { FillSelection } from './layerFill.ts'
 import type { Psd } from 'ag-psd'
 
 export type RasterLayer = Pick<SketchLayer, 'id' | 'name' | 'visible' | 'opacity' | 'x' | 'y' | 'width' | 'height'> & { imageUrl: string }
 export type LayerDocument = {
   version: 1
   method?: 'precision'
+  lastFill?: FillSelection
   fillUndo?: RasterLayer
   width: number
   height: number

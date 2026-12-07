@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useRef, useState, type ComponentProps, type PointerEvent as ReactPointerEvent } from 'react'
 import { Brush, Check, Eraser, Loader2, MapPin, Redo2, Square, Trash2, Undo2, Wand2, X, ZoomIn, ZoomOut } from 'lucide-react'
+import GenerationSelect from './GenerationSelect'
 import UnifiedRange from './UnifiedRange'
 import './ElementEditStudio.css'
 
@@ -22,10 +23,13 @@ export type ElementEditResult = {
   sourceHeight: number
 }
 
+type EditSelect = Pick<ComponentProps<typeof GenerationSelect>, 'value' | 'options' | 'onChange'>
+
 type Props = {
   sourceImageUrl: string
   sourceName?: string
-  modelLabel: string
+  providerSelect: EditSelect
+  modelSelect: EditSelect
   busy?: boolean
   onClose: () => void
   onGenerate: (result: ElementEditResult) => Promise<void>
@@ -79,7 +83,7 @@ function featherMask(source: HTMLCanvasElement, feather: number) {
   return canvas.toDataURL('image/png')
 }
 
-export default function ElementEditStudio({ sourceImageUrl, sourceName, modelLabel, busy = false, onClose, onGenerate }: Props) {
+export default function ElementEditStudio({ sourceImageUrl, sourceName, providerSelect, modelSelect, busy = false, onClose, onGenerate }: Props) {
   const maskCanvasRef = useRef<HTMLCanvasElement>(null)
   const drawingRef = useRef(false)
   const lastPointRef = useRef<Point | null>(null)
@@ -110,6 +114,7 @@ export default function ElementEditStudio({ sourceImageUrl, sourceName, modelLab
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return
       if (event.key === 'Escape' && !submitting && !busy) onClose()
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
         event.preventDefault()
@@ -117,8 +122,8 @@ export default function ElementEditStudio({ sourceImageUrl, sourceName, modelLab
         else void undoMask()
       }
     }
-    window.addEventListener('keydown', handleKeyDown, true)
-    return () => window.removeEventListener('keydown', handleKeyDown, true)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
   })
 
   function pointFromClient(clientX: number, clientY: number): Point {
@@ -527,7 +532,17 @@ export default function ElementEditStudio({ sourceImageUrl, sourceName, modelLab
             <section>
               <div className="element-edit-section-title"><strong>生成设置</strong></div>
               <label>边缘柔化 <em>{feather}px</em><UnifiedRange min={0} max={32} value={feather} onValueChange={setFeather} /></label>
-              <div className="element-edit-output-info"><span>模型<strong>{modelLabel}</strong></span><span>原图尺寸<strong>{naturalImageSize.width} × {naturalImageSize.height}</strong></span></div>
+              <div className="element-edit-generation-field">
+                <span>生图 API</span>
+                <GenerationSelect {...providerSelect} label="元素编辑生图 API" menuLabel="选择元素编辑生图服务"
+                  disabled={submitting || busy} onChange={value => { setError(''); providerSelect.onChange(value) }} />
+              </div>
+              <div className="element-edit-generation-field">
+                <span>生图模型</span>
+                <GenerationSelect {...modelSelect} label="元素编辑生图模型" menuLabel="选择元素编辑生图模型"
+                  disabled={submitting || busy} onChange={value => { setError(''); modelSelect.onChange(value) }} />
+              </div>
+              <div className="element-edit-output-info"><span>原图尺寸<strong>{naturalImageSize.width} × {naturalImageSize.height}</strong></span></div>
               <p>不同描述会按标记顺序逐处生成；选区外使用上一阶段图像覆盖保护，最终只创建一张合成结果。</p>
             </section>
             {error && <div className="element-edit-error" role="alert">{error}</div>}
@@ -542,7 +557,7 @@ export default function ElementEditStudio({ sourceImageUrl, sourceName, modelLab
               className="primary element-edit-run"
               type="button"
               onClick={() => void submit()}
-              disabled={loading || submitting || busy || !hasSelection}
+              disabled={loading || submitting || busy || !hasSelection || !modelSelect.options.length}
               aria-label={submitting || busy ? '正在生成新版本' : '运行元素编辑生成'}
               title={submitting || busy ? '正在生成新版本' : '运行元素编辑生成'}
             >
