@@ -18,7 +18,7 @@ export default function FalSettings({ onSaved }: { onSaved: () => void }) {
       <div className="fal-key-links"><a href="https://fal.ai/dashboard/keys" target="_blank" rel="noreferrer">获取 fal API Key ↗</a><button type="button" onClick={() => { saveFalApiKey(''); setDraft(''); setError(''); setNotice(config.serverConfigured ? '浏览器密钥已清除，当前使用服务器配置。' : '浏览器密钥已清除。') }}>清除浏览器密钥</button></div>
       <div className="fal-service-cards">
         <div><Image size={19} /><strong>画布生图</strong><p>在图像生成框的「生图 API」中选择 fal</p></div>
-        <div><Layers size={19} /><strong>图层拆分 / PSD</strong><p>千问分层 · SAM 3 识别 · fal 模型补全</p></div>
+        <div><Layers size={19} /><strong>图层拆分 / PSD</strong><p>Nano Banana 3 自动分层 · SAM 3 识别 · 图层补全</p></div>
         <div><ScanSearch size={19} /><strong>高清修复</strong><p>Topaz 保真放大 · 文字与插画修复</p></div>
       </div>
       {config.serverConfigured && <p className="fal-settings-note">服务器已配置 fal 服务；填写浏览器密钥后优先使用该密钥。</p>}

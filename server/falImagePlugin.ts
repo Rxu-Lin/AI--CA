@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin, ViteDevServer } from 'vite'
-import { falImageEndpoint, falImageReferenceLimit } from '../src/falImageModels.ts'
+import { falImageEndpoint, falImageReferenceLimit, nanoBanana3Model, nearestFalAspectRatio } from '../src/falImageModels.ts'
 import { FalQueueError, falKey, falQueueRequest, falTaskId } from './falQueue.ts'
 import { workSizeAllowed, type PixelSize } from '../src/outpaint.ts'
 
@@ -16,22 +16,19 @@ type Dependencies = {
 }
 
 const canvasRatios = ['1:1', '16:9', '9:16', '3:2', '2:3', '4:3', '3:4']
-function ratioValue(ratio: string) {
-  const [w, h] = ratio.split(/[:x]/).map(Number)
-  return w / h
-}
-
 export function falSize(model: string, size: string, resolution: string, editing: boolean) {
-  if (size === 'auto' && editing) {
-    if (model.startsWith('gemini-')) return { aspect_ratio: 'auto', resolution }
+  const nanoBanana = model.startsWith('gemini-') || model === nanoBanana3Model.id
+  if (size === 'auto' && (editing || model === nanoBanana3Model.id)) {
+    if (nanoBanana) return { aspect_ratio: 'auto', resolution }
     return { image_size: model.startsWith('gpt-') ? 'auto' : `auto_${resolution}` }
   }
   if (size === 'auto') size = '1:1'
-  const ratio = ratioValue(size)
-  if (!Number.isFinite(ratio) || ratio <= 0) throw new FalQueueError('请选择有效的画面比例。')
-  if (model.startsWith('gemini-')) {
-    const distance = (option: string) => Math.abs(Math.log(ratio / ratioValue(option)))
-    const aspect_ratio = canvasRatios.reduce((best, option) => distance(option) < distance(best) ? option : best)
+  const [ratioWidth, ratioHeight] = size.split(/[:x]/).map(Number)
+  const ratio = ratioWidth / ratioHeight
+  if (!Number.isFinite(ratio) || ratioWidth <= 0 || ratioHeight <= 0) throw new FalQueueError('请选择有效的画面比例。')
+  if (nanoBanana) {
+    const supportedRatios = model === nanoBanana3Model.id ? nanoBanana3Model.ratios : canvasRatios
+    const aspect_ratio = nearestFalAspectRatio(ratioWidth, ratioHeight, supportedRatios)
     return { aspect_ratio, resolution }
   }
   const gpt = model.startsWith('gpt-')
@@ -75,7 +72,11 @@ export function createFalImageService(deps: Dependencies) {
       const resolution = body.imageSize ?? config.defaultResolution
       if (typeof resolution !== 'string' || !config.resolutions.includes(resolution)) throw new FalQueueError('此 fal 模型不支持所选清晰度。')
       const size = deps.aspectRatioFromSize(String(body.size || '1024x1024'))
-      const withMask = Boolean(body.maskUrl && inputs.length && model.startsWith('gpt-'))
+      const withMask = Boolean(body.maskUrl && inputs.length && (model.startsWith('gpt-') || model === nanoBanana3Model.id))
+      if (model === nanoBanana3Model.id && body.maskUrl && !inputs.length) throw new FalQueueError('蒙版编辑需要一张原图。')
+      if (body.background !== undefined && (body.background !== 'transparent' || model !== nanoBanana3Model.id)) {
+        throw new FalQueueError('当前模型不支持所选背景模式。')
+      }
       const work = body.workSize as PixelSize | undefined
       if (work !== undefined && (!work || !withMask || !model.startsWith('gpt-image-2.6-') || !workSizeAllowed(work))) {
         throw new FalQueueError('扩图工作尺寸或蒙版无效。')
@@ -87,13 +88,14 @@ export function createFalImageService(deps: Dependencies) {
       const mask = withMask ? prepared.pop() : undefined
       const data = await falQueueRequest(deps.fetchUpstream, falImageEndpoint(model, inputs.length > 0)!, key, '', {
         prompt: body.prompt.trim(), ...imageSize, num_images: 1, output_format: 'png',
+        ...(body.background ? { background: body.background } : {}),
         ...(prepared.length ? { image_urls: prepared } : {}), ...(mask ? { mask_url: mask } : {}),
       })
       return { requestId: falTaskId(data.request_id) }
     }
 
     const taskId = falTaskId(body.requestId)
-    const data = await falQueueRequest(deps.fetchUpstream, endpoint, key, `/requests/${taskId}${operation === 'status' ? '/status' : ''}`)
+    const data = await falQueueRequest(deps.fetchUpstream, falImageEndpoint(model, body.edit === true)!, key, `/requests/${taskId}${operation === 'status' ? '/status' : ''}`)
     if (operation === 'status') {
       if (!['IN_QUEUE', 'IN_PROGRESS', 'COMPLETED'].includes(String(data.status))) throw new FalQueueError('fal 返回了未知任务状态。', 502)
       return { status: data.status }
@@ -101,7 +103,9 @@ export function createFalImageService(deps: Dependencies) {
     if (Array.isArray(data.has_nsfw_concepts) && data.has_nsfw_concepts.some(Boolean)) throw new FalQueueError('fal 未返回可展示的图片。', 422)
     const link = Array.isArray(data.images) && data.images[0]?.url
     const url = typeof link === 'string' && URL.canParse(link) && new URL(link)
-    if (!url || url.protocol !== 'https:' || url.username || url.password || url.port || !/(^|\.)fal\.media$/i.test(url.hostname)) {
+    const hostedByFal = url && (/(^|\.)fal\.media$/i.test(url.hostname)
+      || (url.hostname === 'storage.googleapis.com' && url.pathname.startsWith('/falserverless/')))
+    if (!hostedByFal || url.protocol !== 'https:' || url.username || url.password || url.port) {
       throw new FalQueueError('fal 未返回有效的结果图片。', 502)
     }
     return { imageUrl: url.href }

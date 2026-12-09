@@ -1,5 +1,6 @@
 import type { SketchLayer } from './sketchDocument'
-import type { FillSelection } from './layerFill.ts'
+import type { FillFrame, FillSelection } from './layerFill.ts'
+import type { nanoDecompositionModel } from './falImageModels.ts'
 import type { Psd } from 'ag-psd'
 
 export type RasterLayer = Pick<SketchLayer, 'id' | 'name' | 'visible' | 'opacity' | 'x' | 'y' | 'width' | 'height'> & { imageUrl: string }
@@ -12,9 +13,19 @@ export type LayerDocument = {
   height: number
   nativeWidth: number
   nativeHeight: number
-  layers: RasterLayer[] // Bottom to top, like SketchDocument and Qwen's official export demo.
+  layers: RasterLayer[] // Bottom to top, like SketchDocument.
 }
-export type LayerSplitJob = { requestId: string; numLayers: number; width: number; height: number; caption: string }
+export type LayerSplitJob = {
+  requestId: string
+  // Older projects identify already-submitted jobs with 'qwen' or omit the model.
+  model?: 'qwen' | typeof nanoDecompositionModel
+  numLayers: number
+  width: number
+  height: number
+  caption: string
+  layerDescriptions?: string[]
+  frame?: FillFrame
+}
 export type LayerImage = { imageUrl: string; width: number; height: number }
 
 export function validateLayerDocument(doc: LayerDocument) {
@@ -35,7 +46,7 @@ export function createLayerDocument(job: LayerSplitJob, images: LayerImage[]): L
   const doc: LayerDocument = {
     version: 1, width: job.width, height: job.height, nativeWidth: images[0].width, nativeHeight: images[0].height,
     layers: images.map((image, index) => ({
-      id: crypto.randomUUID(), name: `图层 ${index + 1}`, imageUrl: image.imageUrl,
+      id: crypto.randomUUID(), name: job.layerDescriptions?.[index] || `图层 ${index + 1}`, imageUrl: image.imageUrl,
       visible: true, opacity: 1, x: 0, y: 0, width: job.width, height: job.height,
     })),
   }

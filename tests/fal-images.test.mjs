@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createFalImageService } from '../server/falImagePlugin.ts'
-import { falImageEndpoint, falImageReferenceLimit } from '../src/falImageModels.ts'
+import { falImageEndpoint, falImageReferenceLimit, nanoBanana3Model } from '../src/falImageModels.ts'
 import { requestFalImage } from '../src/falImageClient.ts'
 import { saveFalApiKey } from '../src/falConfig.ts'
 
 const pairs = [
+  [nanoBanana3Model.id, 'google/nano-banana-3', 'google/nano-banana-3/edit', nanoBanana3Model.maxReferenceImages],
   ['gemini-3-pro-image-preview', 'fal-ai/nano-banana-pro', 'fal-ai/nano-banana-pro/edit', 14],
   ['gemini-3.1-flash-image-preview', 'fal-ai/nano-banana-2', 'fal-ai/nano-banana-2/edit', 14],
   ['gemini-nano-banana-2.1', 'google/nano-banana-2.1', 'google/nano-banana-2.1/edit', 14],
@@ -63,7 +64,7 @@ for (const [model, textPath, editPath, limit] of pairs) {
       assert.equal(body.output_format, 'png')
       assert.equal(body.num_images, 1)
       assert.equal(body.apiKey, undefined)
-      if (model.startsWith('gemini-')) {
+      if (model.startsWith('gemini-') || model === nanoBanana3Model.id) {
         assert.equal(body.aspect_ratio, '16:9')
         assert.equal(body.resolution, '2K')
       } else {
@@ -77,6 +78,39 @@ for (const [model, textPath, editPath, limit] of pairs) {
     assert.equal(calls.length, 2)
   })
 }
+
+test('Nano Banana 3 transparent PNG and mask use native schema and retain the default background otherwise', async () => {
+  const { calls, service } = harness()
+  const base = { ...input, model: nanoBanana3Model.id, imageSize: undefined }
+  await service('submit', { ...base, size: 'auto', background: 'transparent' })
+  await service('submit', { ...base, size: '2500x1000', referenceImageUrls: [refs[0]], maskUrl: refs[1], background: 'transparent' })
+  await service('submit', base)
+  assert.deepEqual(calls[0].body, { prompt: '产品摄影', aspect_ratio: 'auto', resolution: '2K', output_format: 'png', num_images: 1, background: 'transparent' })
+  assert.deepEqual(calls[1].body, { ...calls[0].body, aspect_ratio: '21:9', image_urls: [refs[0]], mask_url: refs[1] })
+  assert.equal(calls[2].body.background, undefined)
+  assert.equal(calls[2].body.mask_url, undefined)
+  await assert.rejects(service('submit', { ...input, background: 'transparent' }), /背景模式/)
+  await assert.rejects(service('submit', { ...base, maskUrl: refs[1] }), /原图/)
+  assert.equal(calls.length, 3)
+})
+
+test('Nano Banana 3 edit can read a task using its nested route after a root queue miss', async () => {
+  const { service, calls } = harness([new Response(null, { status: 404 }), { status: 'COMPLETED' }])
+  const task = { ...input, model: nanoBanana3Model.id, requestId, edit: true }
+  assert.deepEqual(await service('status', task), { status: 'COMPLETED' })
+  assert.deepEqual(calls.map(call => call.url), [nanoBanana3Model.id, nanoBanana3Model.id + '/edit'].map(
+    path => 'https://queue.fal.run/' + path + '/requests/' + requestId + '/status'))
+  assert.ok(calls.every(call => call.method === 'GET'))
+})
+
+test('fal results support the documented falserverless bucket only', async () => {
+  const url = 'https://storage.googleapis.com/falserverless/result.png'
+  const replies = [url, url.replace('/falserverless/', '/other/')]
+  const { service } = harness(replies.map(link => ({ images: [{ url: link }] })))
+  const task = { ...input, model: nanoBanana3Model.id, requestId }
+  assert.deepEqual(await service('result', task), { imageUrl: url })
+  await assert.rejects(service('result', task), /有效的结果/)
+})
 
 test('fal tracks nested models on owner/app, and validates failures and result origins', async () => {
   const { service, calls } = harness([{ status: 'IN_QUEUE' }, { images: [{ url: imageUrl }] }, { images: [{ url: 'https://example.org/image.png' }] }])
@@ -136,5 +170,5 @@ test('fal browser client uses the shared key, retries only task reads and return
   assert.deepEqual(calls.map(call => call.url.split('/').at(-1)), ['submit', 'status', 'status', 'status', 'result'])
   assert.deepEqual(calls[0].body.referenceImageUrls, refs)
   assert.ok(calls.every(call => call.body.apiKey === 'browser-fal-only'))
-  assert.ok(calls.slice(1).every(call => call.body.requestId === requestId && call.body.model === input.model && !call.body.prompt))
+  assert.ok(calls.slice(1).every(call => call.body.requestId === requestId && call.body.model === input.model && call.body.edit === true && !call.body.prompt))
 })

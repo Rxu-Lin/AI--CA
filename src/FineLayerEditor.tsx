@@ -2,11 +2,13 @@ import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from '
 import { BoxSelect, Brush, Check, Eraser, Loader2, MousePointer2, Plus, RotateCcw, Trash2, WandSparkles } from 'lucide-react'
 import UnifiedRange from './UnifiedRange'
 import GenerationSelect from './GenerationSelect'
-import { loadLayerImage, type LayerDocument } from './layerDocument'
-import { cacheLayerImage, collectFineTask, layerRequest, submitFineFill } from './layerSplitClient'
-import { canvasPixels, createFineDocument, emptyFineDraft, extractFineElement, imageCanvas, maskCanvas, patchRasterLayer, rasterLayerCanvas, readMask, prepareFillInputs, unionElementMasks, type FineLayerDraft, type FineTask } from './fineLayerDocument'
+import { loadLayerImage, type LayerDocument, type RasterLayer } from './layerDocument'
+import { cutoutDocument, markedCutoutImage } from './subjectCutout'
+import { cacheLayerImage, collectFineTask, layerRequest, prepareNanoLayerInput, submitFineFill } from './layerSplitClient'
+import { canvasPixels, createFineDocument, emptyFineDraft, extractFineElement, hasTransparentPixels, imageCanvas, maskCanvas, patchRasterLayer, rasterLayerCanvas, readMask, prepareFillInputs, unionElementMasks, type FineLayerDraft, type FineTask } from './fineLayerDocument'
 import { imageAsDataUrl } from './imageDownload'
 import type { FillProvider, LayerFillOptions } from './layerFill'
+import { nanoBanana3Model, nearestFalAspectRatio } from './falImageModels'
 
 type Tool = 'include' | 'exclude' | 'box' | 'brush' | 'erase'
 type Props = {
@@ -19,6 +21,7 @@ type Props = {
   onOpenApiSettings: (provider: FillProvider) => void
   onDraft: (draft: FineLayerDraft) => void
   onComplete: (doc: LayerDocument) => Promise<void>
+  onExtract: (layer: RasterLayer, doc: LayerDocument) => Promise<void>
   onLockChange: (locked: boolean) => void
   onWorkingChange: (working: boolean) => void
 }
@@ -27,7 +30,7 @@ export default function FineLayerEditor(props: Props) {
   const draftRef = useRef(draft)
   const [tool, setTool] = useState<Tool>(draft.targetLayerId ? 'brush' : 'include')
   const [brushSize, setBrushSize] = useState(32)
-  const [source, setSource] = useState<{ url: string; width: number; height: number }>()
+  const [source, setSource] = useState<{ url: string; width: number; height: number; opaque: boolean }>()
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [working, setWorking] = useState(false)
@@ -95,7 +98,10 @@ export default function FineLayerEditor(props: Props) {
       const img = await loadLayerImage(props.sourceImageUrl)
       const width = props.document?.width || img.naturalWidth, height = props.document?.height || img.naturalHeight
       const canvas = draft.targetLayerId && props.document ? await rasterLayerCanvas(props.document, draft.targetLayerId) : await imageCanvas(props.sourceImageUrl, width, height)
-      if (!cancelled) setSource({ url: canvas.toDataURL('image/png'), width, height })
+      if (!cancelled) {
+        const opaque = !draft.targetLayerId || !hasTransparentPixels(canvas)
+        setSource({ url: canvas.toDataURL('image/png'), width, height, opaque })
+      }
     })().catch(reason => { if (!cancelled) setError(reason.message) })
     return () => { cancelled = true }
   }, [props.sourceImageUrl, props.document, draft.targetLayerId])
@@ -198,6 +204,15 @@ export default function FineLayerEditor(props: Props) {
     signal.throwIfAborted()
     const completed = { ...task, resultImageUrl: imageUrl }
     change({ ...draftRef.current, pending: completed })
+    if (task.kind === 'cutout') {
+      const document = await cutoutDocument(imageUrl, source!, task.cutoutPlacement ?? 'original', draftRef.current.name, task.frame)
+      signal.throwIfAborted()
+      props.onLockChange(true)
+      await props.onExtract(document.layers[0], document)
+      change({ ...draftRef.current, pending: undefined })
+      setNotice('透明主体已添加到原节点右侧。')
+      return
+    }
     if (task.kind === 'segment') {
       const mask = await readMask(imageUrl, source!.width, source!.height)
       if (!mask.some(Boolean)) throw new Error('没有识别到有效选区，请调整标记或描述后重试。')
@@ -231,6 +246,24 @@ export default function FineLayerEditor(props: Props) {
       await finish(task, signal)
     })
   }
+  async function extractCutout() {
+    if (!source || blocked || !props.ready) return
+    await work('正在提交透明主体提取…', async signal => {
+      const snapshot = draftRef.current
+      const placement = snapshot.cutoutPlacement ?? 'original'
+      const [imageUrl, markedImageUrl] = await Promise.all([cacheLayerImage(source.url), markedCutoutImage(source, snapshot)])
+      if (!markedImageUrl && !snapshot.prompt.trim()) throw new Error('请描述主体，或在原图中标出主体。')
+      const prepare = (url: string) => placement === 'original' ? prepareNanoLayerInput(url, source.width, source.height) : { imageUrl: url, aspectRatio: 'auto', frame: undefined }
+      const [original, guide] = await Promise.all([prepare(source.url), markedImageUrl && prepare(markedImageUrl)])
+      signal.throwIfAborted()
+      const receipt = await layerRequest<{ requestId: string; model: string }>('cutout-submit', {
+        imageUrl: original.imageUrl, description: snapshot.prompt, markedImageUrl: guide ? guide.imageUrl : undefined, placement, aspectRatio: original.aspectRatio,
+      }, signal)
+      const task: FineTask = { ...receipt, kind: 'cutout', provider: 'fal', imageUrl, cutoutPlacement: placement, frame: original.frame }
+      change({ ...snapshot, pending: task })
+      await finish(task, signal)
+    })
+  }
   async function extract() {
     if (!source || blocked || !draft.maskUrl) return
     await work('正在提取原图像素…', async () => {
@@ -247,12 +280,15 @@ export default function FineLayerEditor(props: Props) {
       const mask = repair ? await readMask(snapshot.maskUrl!, source.width, source.height) : await unionElementMasks(snapshot.elements, source.width, source.height)
       if (!mask.some(Boolean)) throw new Error('请先选择要补全的区域。')
       const choice = { provider: service.value, model: selectedModel.id }
-      const inputs = await prepareFillInputs(source, mask, choice, props.fill.ratioFor(source.width, source.height))
+      const ratio = choice.model === nanoBanana3Model.id ? nearestFalAspectRatio(source.width, source.height, nanoBanana3Model.ratios)
+        : props.fill.ratioFor(source.width, source.height)
+      const inputs = await prepareFillInputs(source, mask, choice, ratio)
       const [maskUrl, imageUrl] = await Promise.all([cacheLayerImage(inputs.originalMaskUrl), cacheLayerImage(source.url)])
       signal.throwIfAborted()
       const kind = repair ? 'layer' : 'background'
       const receipt = await submitFineFill(choice, props.fill.apiMart, {
         imageUrl: inputs.imageUrl, maskUrl: inputs.maskUrl, size: inputs.size, task: kind, prompt: snapshot.fillPrompt,
+        ...(choice.model === nanoBanana3Model.id && repair && source.opaque && { background: 'opaque' }),
       }, signal)
       const task: FineTask = { ...choice, requestId: receipt.requestId, resultImageUrl: receipt.imageUrl, kind, imageUrl, maskUrl, frame: inputs.frame,
         ...(repair ? { document: props.document, targetLayerId: snapshot.targetLayerId } : {}),
@@ -307,6 +343,17 @@ export default function FineLayerEditor(props: Props) {
           <UnifiedRange aria-label="选区画笔直径" min={2} max={Math.max(100, Math.min(400, Math.round((source?.width || 1000) / 3)))} value={brushSize} disabled={blocked} onValueChange={setBrushSize} />
           {!repair && <><label className="fine-layer-name">图层名称<input value={draft.name} maxLength={80} disabled={blocked} onChange={event => change({ ...draft, name: event.target.value })} /></label><button type="button" className="fine-layer-wide" disabled={blocked || !draft.maskUrl || draft.elements.length >= 8 || !maskReady} onClick={() => void extract()}><Plus size={14} />提取为图层</button></>}
         </section>
+        {!repair && <section className="fine-cutout"><details>
+          <summary>Nano Banana 3 · 提取透明主体</summary>
+          <p className="layer-split-help">使用上方的元素描述或选区，生成一张独立的透明 PNG。</p>
+          <div className="fine-fill-field"><span>主体位置</span>
+            <GenerationSelect label="主体位置" menuLabel="选择主体位置" value={draft.cutoutPlacement ?? 'original'}
+              options={[{ value: 'original', label: '保留原位置' }, { value: 'centered', label: '主体居中' }]} disabled={blocked}
+              onChange={value => change({ ...draftRef.current, cutoutPlacement: value === 'centered' ? 'centered' : 'original' })} />
+          </div>
+          <button type="button" className="fine-layer-wide" disabled={blocked || !source || !props.ready || (!draft.prompt.trim() && !draft.points.some(p => p.label) && !draft.box && !draft.maskUrl)}
+            onClick={() => void extractCutout()}><Plus size={14} />提取透明 PNG 到画布</button>
+        </details></section>}
         {!repair && <section>
           <div className="layer-split-section-title"><strong>② 已提取元素</strong><span>{draft.elements.length} / 8</span></div>
           {draft.elements.length ? <div className="fine-layer-elements">{draft.elements.map(element => <div key={element.id}><img src={element.imageUrl} alt="" /><span>{element.name}</span><button type="button" aria-label={`移除${element.name}`} disabled={blocked} onClick={() => change({ ...draft, elements: draft.elements.filter(item => item.id !== element.id) })}><Trash2 size={13} /></button></div>)}</div> : <p className="layer-split-help">每个元素直接提取原图像素，可连续添加多个元素。已提取区域不会重复分配。</p>}

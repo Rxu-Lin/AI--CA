@@ -3,8 +3,10 @@ import react from '@vitejs/plugin-react'
 import { model3DAssetsPlugin } from './server/model3dPlugin.ts'
 import { LayerSplitError, layerSplitPlugin } from './server/layerSplitPlugin.ts'
 import { upscalePlugin } from './server/upscalePlugin.ts'
+import { nanoBanana3Model } from './src/falImageModels.ts'
 import { falImagePlugin } from './server/falImagePlugin.ts'
 import { workSizeAllowed, type PixelSize } from './src/outpaint.ts'
+import { apiMartVideoModels, happyWanAspectRatio, happyWanAspectRatios, type VideoResolutionTier } from './src/apiMartVideoModels.ts'
 import { deleteProjectMedia } from './server/deleteProjectMedia.ts'
 import { ZipArchive, type ArchiverError } from 'archiver'
 import { Open as ZipOpen } from 'unzipper'
@@ -114,7 +116,6 @@ function getUpstreamProxyDispatcher() {
 
 type ApiMode = 'mock' | 'apimart'
 type ImageResolutionTier = '1K' | '1.5K' | '2K' | '3K' | '4K'
-type VideoResolutionTier = '480p' | '720p' | '768P' | '1080p' | '2K' | '4k'
 
 type ApiConfig = {
   mode: ApiMode
@@ -1200,61 +1201,6 @@ const apiMartModelConfigs: Record<
   },
 }
 
-const apiMartVideoModelConfigs: Record<
-  string,
-  {
-    label: string
-    resolutions: VideoResolutionTier[]
-    defaultResolution: VideoResolutionTier
-    minDuration: number
-    maxDuration: number
-    defaultDuration: number
-    maxReferenceImages: number
-    maxReferenceVideos: number
-  }
-> = {
-  'seedance-2.5': {
-    label: 'Seedance 2.5',
-    resolutions: ['480p', '720p', '1080p'],
-    defaultResolution: '720p',
-    minDuration: 4,
-    maxDuration: 30,
-    defaultDuration: 5,
-    maxReferenceImages: 30,
-    maxReferenceVideos: 10,
-  },
-  'seedance-2.0': {
-    label: 'Seedance 2.0',
-    resolutions: ['480p', '720p', '1080p', '4k'],
-    defaultResolution: '720p',
-    minDuration: 4,
-    maxDuration: 15,
-    defaultDuration: 5,
-    maxReferenceImages: 9,
-    maxReferenceVideos: 3,
-  },
-  'MiniMax-H3': {
-    label: 'MiniMax H3',
-    resolutions: ['768P', '2K'],
-    defaultResolution: '2K',
-    minDuration: 4,
-    maxDuration: 15,
-    defaultDuration: 5,
-    maxReferenceImages: 9,
-    maxReferenceVideos: 0,
-  },
-  'muse-video-ext': {
-    label: 'Muse Video',
-    resolutions: ['720p'],
-    defaultResolution: '720p',
-    minDuration: 10,
-    maxDuration: 10,
-    defaultDuration: 10,
-    maxReferenceImages: 9,
-    maxReferenceVideos: 0,
-  },
-}
-
 function apiMartSiblingEndpoint(generationEndpoint: string, siblingPath: string) {
   const url = new URL(generationEndpoint)
   const versionIndex = url.pathname.indexOf('/v1')
@@ -1564,7 +1510,7 @@ async function uploadApiMartReferenceImage(
   const isApiMartAssetUrl = /^asset:\/\//i.test(normalizedImageUrl)
   const isPublicHttpUrl = /^https?:\/\//i.test(normalizedImageUrl) && !shouldInlineReferenceImage(normalizedImageUrl)
   if (isApiMartAssetUrl && !allowAssetUrl) {
-    throw new UpstreamHttpError(`参考图 ${index + 1} 为私有素材地址，此图像模型仅支持公网图片网址，请重新上传原图。`, 400)
+    throw new UpstreamHttpError(`参考图 ${index + 1} 为私有素材地址，此模型需要公网图片网址，请重新上传原图。`, 400)
   }
   if (isApiMartAssetUrl || isPublicHttpUrl) return normalizedImageUrl
 
@@ -1621,10 +1567,14 @@ async function uploadApiMartReferenceVideo(
   apiKey: string,
   videoUrl: string,
   index: number,
+  allowAssetUrl = true,
 ) {
   const normalizedVideoUrl = videoUrl.trim()
   const isApiMartAssetUrl = /^asset:\/\//i.test(normalizedVideoUrl)
   const isPublicHttpUrl = /^https?:\/\//i.test(normalizedVideoUrl) && !shouldInlineReferenceImage(normalizedVideoUrl)
+  if (isApiMartAssetUrl && !allowAssetUrl) {
+    throw new UpstreamHttpError(`参考视频 ${index + 1} 为私有素材地址，此模型需要公网视频网址，请重新上传原视频。`, 400)
+  }
   if (isApiMartAssetUrl || isPublicHttpUrl) return normalizedVideoUrl
 
   const video = await loadMediaBuffer(normalizedVideoUrl)
@@ -1661,6 +1611,9 @@ async function uploadApiMartReferenceVideo(
   if (!uploadedUrl) {
     throw new Error(`API Mart 未返回参考视频 ${index + 1} 的上传地址。`)
   }
+  if (!allowAssetUrl && (!/^https?:\/\//i.test(uploadedUrl) || shouldInlineReferenceImage(uploadedUrl))) {
+    throw new Error(`API Mart 未返回参考视频 ${index + 1} 的公网 HTTP(S) 网址，请重新上传视频。`)
+  }
   return uploadedUrl
 }
 
@@ -1681,6 +1634,19 @@ async function prepareMuseVideoReferenceImages(imageUrls: string[]) {
   return prepared
 }
 
+async function prepareVideoReferences(
+  urls: string[],
+  batchSize: number,
+  upload: (url: string, index: number) => Promise<string>,
+) {
+  const prepared: string[] = []
+  for (let start = 0; start < urls.length; start += batchSize) {
+    const batch = urls.slice(start, start + batchSize)
+    prepared.push(...await Promise.all(batch.map((url, index) => upload(url, start + index))))
+  }
+  return prepared
+}
+
 async function requestApiMartVideo(
   config: ApiConfig,
   prompt: string,
@@ -1689,13 +1655,17 @@ async function requestApiMartVideo(
 ) {
   if (!config.apiKey?.trim()) throw new UpstreamHttpError('请先填写 API Mart API Key。', 400)
   const modelId = config.videoModel || 'seedance-2.5'
-  const modelConfig = apiMartVideoModelConfigs[modelId]
+  const modelConfig = apiMartVideoModels.find(model => model.id === modelId)
   if (!modelConfig) throw new UpstreamHttpError('当前 API Mart 视频模型不在网站内置的可选列表中。', 400)
   const isMuse = modelId === 'muse-video-ext'
+  const isHappyWan = modelId === 'happywan-prime'
   if (isMuse && !prompt.trim()) throw new UpstreamHttpError('Muse Video 必须填写提示词。', 400)
+  if (isHappyWan && !prompt.trim() && !referenceImageUrls.length && !referenceVideoUrls.length) {
+    throw new UpstreamHttpError('HappyWan Prime 需要提示词或至少一个参考素材。', 400)
+  }
 
-  const aspectRatio = aspectRatioFromSize(config.size)
-  const supportedRatios = new Set(isMuse
+  const aspectRatio = isHappyWan ? happyWanAspectRatio(config.size || 'auto')?.ratio ?? config.size : aspectRatioFromSize(config.size)
+  const supportedRatios = new Set(isHappyWan ? happyWanAspectRatios.map(option => option.ratio) : isMuse
     ? ['16:9', '3:2', '4:3', '1:1', '3:4', '2:3', '9:16', 'auto']
     : ['16:9', '4:3', '1:1', '3:4', '9:16'])
   if (!supportedRatios.has(aspectRatio)) {
@@ -1714,20 +1684,16 @@ async function requestApiMartVideo(
   if (referenceVideoUrls.length > modelConfig.maxReferenceVideos) {
     const supportMessage = modelConfig.maxReferenceVideos
       ? `${modelConfig.label} 最多支持 ${modelConfig.maxReferenceVideos} 个参考视频，现已连接 ${referenceVideoUrls.length} 个。`
-      : `${modelConfig.label} 不支持参考视频，请切换为 Seedance 2.0 或 Seedance 2.5。`
+      : `${modelConfig.label} 不支持参考视频，请切换到支持视频参考的模型。`
     throw new UpstreamHttpError(supportMessage, 400)
   }
 
   const videoEndpoint = apiMartVideoEndpoint(config.endpoint.trim())
-  const preparedImages = isMuse ? await prepareMuseVideoReferenceImages(referenceImageUrls) : await Promise.all(
-    referenceImageUrls.map((imageUrl, index) =>
-      uploadApiMartReferenceImage(config.endpoint.trim(), config.apiKey.trim(), imageUrl, index),
-    ),
+  const preparedImages = isMuse ? await prepareMuseVideoReferenceImages(referenceImageUrls) : await prepareVideoReferences(
+    referenceImageUrls, 3, (url, index) => uploadApiMartReferenceImage(config.endpoint.trim(), config.apiKey.trim(), url, index, !isHappyWan),
   )
-  const preparedVideos = await Promise.all(
-    referenceVideoUrls.map((videoUrl, index) =>
-      uploadApiMartReferenceVideo(config.endpoint.trim(), config.apiKey.trim(), videoUrl, index),
-    ),
+  const preparedVideos = await prepareVideoReferences(
+    referenceVideoUrls, 1, (url, index) => uploadApiMartReferenceVideo(config.endpoint.trim(), config.apiKey.trim(), url, index, !isHappyWan),
   )
   const requestedResolution = config.videoResolution
   const resolution = requestedResolution && modelConfig.resolutions.includes(requestedResolution)
@@ -1739,13 +1705,19 @@ async function requestApiMartVideo(
     : modelConfig.defaultDuration
   const payload: Record<string, unknown> = {
     model: modelId,
-    prompt,
+    ...(prompt.trim() ? { prompt } : {}),
     duration,
-    resolution,
+    resolution: isHappyWan ? resolution.toUpperCase() : resolution,
   }
   if (isMuse) {
     payload.n = 1
     if (aspectRatio !== 'auto') payload.aspect_ratio = aspectRatio
+  } else if (isHappyWan) {
+    payload.aspect_ratio = aspectRatio
+    payload.audio = true
+    if (preparedImages.length || preparedVideos.length) payload.omni_reference_task_type = 'reference'
+    // Without an explicit role, image-only requests turn the first two images into keyframes.
+    if (preparedImages.length) payload.generation_type = 'reference'
   } else {
     payload[modelId === 'MiniMax-H3' ? 'aspect_ratio' : 'size'] = aspectRatio
     if (modelId !== 'MiniMax-H3') payload.generate_audio = true
@@ -1766,15 +1738,17 @@ async function requestApiMartVideo(
   }
 
   const directUrl = apiMartVideoUrl(created)
-  if (directUrl && (!isMuse || apiMartTaskStatus(created) === 'completed')) return { data: [{ url: directUrl }], apimart: created }
+  const requiresCompletion = isMuse || isHappyWan
+  if (directUrl && (!requiresCompletion || apiMartTaskStatus(created) === 'completed')) return { data: [{ url: directUrl }], apimart: created }
 
   const taskId = apiMartTaskId(created)
   if (!taskId) throw new Error(`API Mart 已响应，但没有返回视频任务 ID。响应：${compactJson(created)}`)
 
   const taskEndpoint = apiMartTaskEndpoint(videoEndpoint, taskId)
   let consecutiveQueryFailures = 0
-  for (let index = 0; index < 180; index += 1) {
-    await new Promise((resolve) => setTimeout(resolve, !isMuse && index === 0 ? 3000 : 5000))
+  const pollInterval = isHappyWan ? 15_000 : 5000
+  for (let index = 0; index < 15 * 60_000 / pollInterval; index += 1) {
+    await new Promise((resolve) => setTimeout(resolve, !requiresCompletion && index === 0 ? 3000 : pollInterval))
     let result: unknown
     try {
       result = await getJson(taskEndpoint, headers, '视频')
@@ -1792,7 +1766,7 @@ async function requestApiMartVideo(
       throw new Error(`API Mart 视频生成失败：${apiMartTaskError(result) || status}`)
     }
     const videoUrl = apiMartVideoUrl(result)
-    if (videoUrl && (!isMuse || status === 'completed')) return { data: [{ url: videoUrl }], apimart: result }
+    if (videoUrl && (!requiresCompletion || status === 'completed')) return { data: [{ url: videoUrl }], apimart: result }
     if (status === 'completed') throw new Error('API Mart 视频任务已完成，但响应中没有找到视频地址。')
   }
 
@@ -1816,9 +1790,9 @@ async function proxyVideoGeneration(body: {
   referenceVideoUrls?: string[]
 }) {
   const config = body.config
-  const prompt = body.prompt?.trim()
+  const prompt = body.prompt?.trim() || ''
   if (!config) throw new Error('缺少 API 配置')
-  if (!prompt) throw new Error('缺少视频提示词')
+  if (!prompt && config.videoModel !== 'happywan-prime') throw new UpstreamHttpError('缺少视频提示词', 400)
   if (config.mode !== 'apimart') throw new UpstreamHttpError('视频生成目前需要使用 API Mart 模式。', 400)
   if (!config.endpoint?.trim()) throw new UpstreamHttpError('请先填写 API Mart Endpoint。', 400)
   const referenceVideoUrls = Array.isArray(body.referenceVideoUrls)
@@ -2423,7 +2397,8 @@ export default defineConfig({
     upscalePlugin({ readBody, sendJson, fetchUpstream, consumeGenerationQuota }),
     falImagePlugin({
       readBody, sendJson, fetchUpstream, consumeGenerationQuota,
-      prepareReferences: prepareReferenceImages, aspectRatioFromSize, models: apiMartModelConfigs,
+      prepareReferences: prepareReferenceImages, aspectRatioFromSize,
+      models: { ...apiMartModelConfigs, [nanoBanana3Model.id]: nanoBanana3Model },
     }),
   ],
   resolve: { dedupe: ['react', 'react-dom'] },

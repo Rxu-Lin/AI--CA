@@ -1,5 +1,24 @@
+export const nanoDecompositionModel = 'google/nano-banana-3/layer-decomposition'
+export const nanoBanana3Model = {
+  id: 'google/nano-banana-3',
+  label: 'Nano Banana 3',
+  resolutions: ['1K', '2K', '4K'],
+  ratios: ['1:1', '16:9', '9:16', '3:2', '2:3', '4:3', '3:4', '21:9', '5:4', '4:5', '4:1', '1:4', '8:1', '1:8'],
+  defaultResolution: '2K',
+  maxReferenceImages: 14,
+} as const
+
+export function nearestFalAspectRatio(width: number, height: number, ratios: readonly string[]) {
+  const distance = (option: string) => {
+    const [w, h] = option.split(':').map(Number)
+    return Math.abs(Math.log((width / height) / (w / h)))
+  }
+  return ratios.reduce((best, option) => distance(option) < distance(best) ? option : best)
+}
+
 // Keys are the canvas model IDs so switching providers can preserve the selected model.
 const textEndpoints: Readonly<Record<string, string>> = {
+  [nanoBanana3Model.id]: nanoBanana3Model.id,
   'gemini-3-pro-image-preview': 'fal-ai/nano-banana-pro',
   'gemini-3.1-flash-image-preview': 'fal-ai/nano-banana-2',
   'gemini-nano-banana-2.1': 'google/nano-banana-2.1',
@@ -20,6 +39,7 @@ export function falImageEndpoint(model: string, edit = false) {
 
 export function falImageReferenceLimit(model: string) {
   if (!falImageEndpoint(model)) return 0
+  if (model === nanoBanana3Model.id) return nanoBanana3Model.maxReferenceImages
   if (model.startsWith('gpt-')) return 16
   return model.startsWith('seedream-') ? 10 : 14
 }

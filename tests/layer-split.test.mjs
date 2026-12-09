@@ -11,6 +11,9 @@ import { initializeCanvas, writePsd, readPsd } from 'ag-psd'
 import { createLayerSplitService, pngDimensions } from '../server/layerSplitPlugin.ts'
 import { createLayerDocument, renderLayerDocument, buildLayerPsd, moveRasterLayer, validateLayerDocument, loadLayerImage } from '../src/layerDocument.ts'
 
+import { nanoBanana3Model, nanoDecompositionModel } from '../src/falImageModels.ts'
+import { prepareNanoLayerInput, collectLayerSplit } from '../src/layerSplitClient.ts'
+
 initializeCanvas(createCanvas, (width, height) => new ImageData(width, height))
 const plain = value => JSON.parse(JSON.stringify(value))
 const job = { requestId: 'layer-task-1234', numLayers: 4, width: 300, height: 180, caption: '' }
@@ -43,33 +46,101 @@ async function serviceHarness(responses) {
   return { service, calls, cacheDir }
 }
 
-test('layer submission uses fixed fal endpoint, separate credential, PNG and safety checks', async () => {
+test('automatic layer submission uses the fixed Nano Banana endpoint and fal credential', async () => {
   const h = await serviceHarness([{ request_id: job.requestId, status_url: 'https://attacker.example/steal' }])
-  assert.deepEqual(await h.service.submit({ apiKey: ' fal-test-key ', imageUrl: pngUrl, numLayers: 4, caption: ' 产品与背景 ' }), { requestId: job.requestId })
-  assert.equal(h.calls[0].url, 'https://queue.fal.run/fal-ai/qwen-image-layered')
+  assert.deepEqual(await h.service.submit({ apiKey: ' fal-test-key ', model: nanoDecompositionModel, imageUrl: pngUrl, numLayers: 4, caption: ' 产品与背景 ' }), { requestId: job.requestId })
+  assert.equal(h.calls[0].url, 'https://queue.fal.run/' + nanoDecompositionModel)
   assert.equal(h.calls[0].headers.Authorization, 'Key fal-test-key')
   assert.equal(h.calls[0].redirect, 'error')
-  assert.deepEqual(h.calls[0].body, { image_url: pngUrl, num_layers: 4, output_format: 'png', enable_safety_checker: true, prompt: '产品与背景' })
+  assert.deepEqual(h.calls[0].body, { image_url: pngUrl, num_layers: 4, resolution: '2K', aspect_ratio: 'auto', prompt: '产品与背景' })
+})
+
+test('Nano Banana 3 validates ordered layer prompts and tracks the existing decomposition task', async () => {
+  const names = ['背景', '产品', '文字']
+  const task = { requestId: job.requestId, apiKey: 'fal-test-key', model: nanoDecompositionModel }
+  const input = { ...task, numLayers: 3, imageUrl: pngUrl, caption: '产品海报', layerDescriptions: names, aspectRatio: '3:2' }
+  const h = await serviceHarness([
+    { request_id: job.requestId }, new Response(null, { status: 404 }), { status: 'COMPLETED' },
+    { layers: names.map((_, i) => ({ url: 'https://fal.media/layer-' + i + '.png' })) },
+    ...names.map(() => new Response(png)),
+  ])
+  assert.deepEqual(await h.service.submit(input), { requestId: job.requestId })
+  assert.ok(h.calls[0].url.endsWith(nanoDecompositionModel))
+  assert.deepEqual(h.calls[0].body, { image_url: pngUrl, num_layers: 3, layers: names, resolution: '2K', aspect_ratio: '3:2', prompt: '产品海报' })
+  assert.equal((await h.service.status(task)).status, 'COMPLETED')
+  assert.equal(h.calls[1].url, 'https://queue.fal.run/google/nano-banana-3/requests/' + job.requestId + '/status')
+  assert.equal(h.calls[2].url, 'https://queue.fal.run/' + nanoDecompositionModel + '/requests/' + job.requestId + '/status')
+  assert.equal((await h.service.result(task)).images.length, 3)
+  assert.equal(h.calls.filter(call => call.method === 'POST').length, 1)
+  const invalid = await serviceHarness([])
+  for (const patch of [{ layerDescriptions: ['', 'a', 'b'] }, { layerDescriptions: ['背景'] }, { numLayers: 7 }, { aspectRatio: '5:11' }]) {
+    await assert.rejects(invalid.service.submit({ ...input, ...patch }), /3–6|比例/)
+  }
+  assert.equal(invalid.calls.length, 0)
+  const wrongPayload = await serviceHarness([{ images: names.map(() => ({ url: 'https://fal.media/test.png' })) }])
+  await assert.rejects(wrongPayload.service.result(task), /3–6/)
+})
+
+test('resumed Nano Banana decomposition restores source framing, Z order, names and transparent PNGs', async t => {
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const body = JSON.parse(init.body)
+    if (url === '/api/images/cache') return Response.json({ imageUrl: body.imageUrl })
+    assert.deepEqual(body, { requestId: job.requestId, model: nanoDecompositionModel })
+    if (url.endsWith('/status')) return Response.json({ status: 'COMPLETED' })
+    assert.ok(url.endsWith('/result'))
+    return Response.json({ images: outputs })
+  })
+  globalThis.document = { createElement: () => createCanvas(1, 1) }
+  globalThis.Image = Image
+  const base = image(10, 7, '#0099dd'), subject = image(10, 7, '#ff0000', true), detail = createCanvas(10, 7)
+  const detailCtx = detail.getContext('2d')
+  detailCtx.fillStyle = '#ffff00'; detailCtx.fillRect(4, 3, 1, 1)
+  const source = createCanvas(10, 7)
+  for (const canvas of [base, subject, detail]) source.getContext('2d').drawImage(canvas, 0, 0)
+  const sourceUrl = source.toDataURL('image/png')
+  const prepared = await prepareNanoLayerInput(sourceUrl, 10, 7)
+  assert.equal(prepared.aspectRatio, '3:2')
+  assert.deepEqual(prepared.frame, { width: 12, height: 8, x: 1, y: 0, contentWidth: 10, contentHeight: 7 })
+  const outputs = await Promise.all([detail, subject, base].map(async canvas => ({
+    imageUrl: (await prepareNanoLayerInput(canvas.toDataURL('image/png'), 10, 7)).imageUrl,
+    width: prepared.frame.width, height: prepared.frame.height,
+  })))
+  const names = ['背景', '主体', '高光']
+  const doc = await collectLayerSplit({ ...job, width: 10, height: 7, model: nanoDecompositionModel, frame: prepared.frame, layerDescriptions: names }, () => {}, undefined, sourceUrl)
+  assert.deepEqual([doc.width, doc.height, doc.nativeWidth, doc.nativeHeight], [10, 7, 10, 7])
+  assert.deepEqual(doc.layers.map(layer => layer.name), names)
+  assert.deepEqual((await renderLayerDocument(doc)).toBuffer('image/png'), source.toBuffer('image/png'))
+  for (const [index, canvas] of [base, subject, detail].entries()) {
+    const actual = await loadLayerImage(doc.layers[index].imageUrl)
+    const rgba = createCanvas(10, 7); rgba.getContext('2d').drawImage(actual, 0, 0)
+    assert.deepEqual(rgba.toBuffer('image/png'), canvas.toBuffer('image/png'))
+  }
 })
 
 test('invalid inputs and missing key do not make paid requests', async () => {
   const h = await serviceHarness([])
-  await assert.rejects(h.service.submit({ apiKey: '', imageUrl: pngUrl, numLayers: 4 }), /fal API Key/)
-  for (const count of [0, 1, 9, 4.2, '4']) await assert.rejects(h.service.submit({ apiKey: 'test', imageUrl: pngUrl, numLayers: count }), /2–8/)
-  await assert.rejects(h.service.submit({ apiKey: 'test', imageUrl: 'http://localhost/private', numLayers: 4 }), /重新打开/)
+  const input = { apiKey: 'test', model: nanoDecompositionModel, imageUrl: pngUrl, numLayers: 4 }
+  await assert.rejects(h.service.submit({ ...input, apiKey: '' }), /fal API Key/)
+  for (const model of [undefined, 'qwen', 'fal-ai/qwen-image-layered']) {
+    await assert.rejects(h.service.submit({ ...input, model }), /Nano Banana 3/)
+  }
+  for (const count of [2, 7, 4.2, '4']) await assert.rejects(h.service.submit({ ...input, numLayers: count }), /3–6/)
+  await assert.rejects(h.service.submit({ ...input, imageUrl: 'http://localhost/private' }), /重新打开/)
   await assert.rejects(h.service.status({ apiKey: 'test', requestId: '../anything' }), /编号无效/)
   assert.equal(h.calls.length, 0)
 })
 
-test('status and resume only query the original request; failures are not resubmitted', async () => {
+test('saved legacy jobs with or without a model resume on their original queue', async () => {
   const h = await serviceHarness([{ status: 'IN_QUEUE', queue_position: 2 }, { status: 'IN_PROGRESS' }, { status: 'COMPLETED' }])
-  for (const status of ['IN_QUEUE', 'IN_PROGRESS', 'COMPLETED']) assert.equal((await h.service.status({ apiKey: 'test', requestId: job.requestId })).status, status)
-  assert.ok(h.calls.every(call => call.method === 'GET' && call.url.endsWith(`/requests/${job.requestId}/status`)))
+  for (const [model, status] of [[undefined, 'IN_QUEUE'], ['qwen', 'IN_PROGRESS'], ['qwen', 'COMPLETED']]) {
+    assert.equal((await h.service.status({ apiKey: 'test', requestId: job.requestId, model })).status, status)
+  }
+  assert.ok(h.calls.every(call => call.method === 'GET' && call.url === `https://queue.fal.run/fal-ai/qwen-image-layered/requests/${job.requestId}/status`))
   const failed = await serviceHarness([{ status: 'COMPLETED', error: 'fal-test-key rejected' }])
   await assert.rejects(failed.service.status({ apiKey: 'fal-test-key', requestId: job.requestId }), error => !error.message.includes('fal-test-key') && error.message.includes('[redacted]'))
   assert.equal(failed.calls.length, 1)
   const rejected = await serviceHarness([new Response(JSON.stringify({ detail: 'Insufficient balance' }), { status: 403 })])
-  await assert.rejects(rejected.service.submit({ apiKey: 'test', imageUrl: pngUrl, numLayers: 4 }), error => error.statusCode === 403)
+  await assert.rejects(rejected.service.submit({ apiKey: 'test', model: nanoDecompositionModel, imageUrl: pngUrl, numLayers: 4 }), error => error.statusCode === 403)
   assert.equal(rejected.calls.length, 1)
 })
 
@@ -187,10 +258,12 @@ test('project package includes every raster layer and restores edited order with
 
 test('Run creates a connected result with exact source dimensions; failures retain request id for resume', async () => {
   let index = 0
+  const submissions = []
   const context = functionsFrom('src/App.tsx', ['submitLayerSplit', 'finishLayerSplit'], {
-    AbortController, Map, layerSplitSession: { nodeId: 'original' },
+    AbortController, Map, nanoDecompositionModel, nanoBanana3Model, layerSplitSession: { nodeId: 'original' },
     nodes: [{ id: 'original', position: { x: 0, y: 0 }, data: { imageUrl: '/original.png', title: '原图' } }], edges: [],
-    cacheCanvasImage: async () => '/cache.png', layerRequest: async () => ({ requestId: job.requestId }),
+    cacheCanvasImage: async () => '/cache.png', prepareNanoLayerInput: async imageUrl => ({ imageUrl, aspectRatio: '9:16' }),
+    layerRequest: async (operation, payload) => { submissions.push([operation, payload.model]); return { requestId: job.requestId } },
     findImageResultPosition: node => node.position,
     id: prefix => `${prefix}-${++index}`, MarkerType: { ArrowClosed: 'arrow' }, workflowEdgeColor: '#aaa', imageInputHandlePrefix: 'image-',
     activeLayerRunsRef: { current: new Map() },
@@ -202,8 +275,11 @@ test('Run creates a connected result with exact source dimensions; failures reta
   context.setLayerSplitSession = value => { context.layerSplitSession = value }
   await context.submitLayerSplit({ imageUrl: pngUrl, width: 1200, height: 2132, numLayers: 4, caption: 'test' })
   await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(submissions, [['submit', nanoDecompositionModel]])
   assert.equal(context.nodes.length, 2)
   const node = context.nodes[1]
+  assert.equal(node.data.layerSplitJob.model, nanoDecompositionModel)
+  assert.equal(node.data.model, nanoBanana3Model.id)
   assert.equal(node.data.size, '1200x2132')
   assert.equal(node.data.layerSplitJob.requestId, job.requestId)
   assert.equal(node.data.status, 'error')

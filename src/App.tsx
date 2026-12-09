@@ -94,8 +94,8 @@ import type { LayerFillOptions } from './layerFill'
 import type { LayerSplitInput } from './LayerSplitStudio'
 import { renderLayerDocument, saveLayerBlob as downloadBlob, type LayerDocument, type LayerSplitJob, type RasterLayer } from './layerDocument'
 import { imageAsDataUrl, readCanvasImageFile, isLocalCanvas } from './imageDownload'
-import { collectLayerSplit, layerRequest } from './layerSplitClient'
-import { mapFineDraftImages, type FineLayerDraft } from './fineLayerDocument'
+import { collectLayerSplit, layerRequest, prepareNanoLayerInput } from './layerSplitClient'
+import { editMaskedElement, mapFineDraftImages, type FineLayerDraft } from './fineLayerDocument'
 import { collectUpscale, upscaleRequest } from './upscaleClient'
 import { upscaleDimensions, upscaleModes, type UpscaleInput, type UpscaleJob } from './upscale'
 import UpscaleStudio from './UpscaleStudio'
@@ -105,8 +105,9 @@ import FalSettings from './FalSettings'
 import FalServiceStatus from './FalServiceStatus'
 import { useFalConfig } from './useFalConfig'
 import { falConfigReady } from './falConfig'
-import { falImageEndpoint, falImageReferenceLimit } from './falImageModels'
+import { nanoDecompositionModel, falImageEndpoint, falImageReferenceLimit, nanoBanana3Model } from './falImageModels'
 import { requestFalImage } from './falImageClient'
+import { apiMartVideoModels, happyWanAspectRatio, happyWanAspectRatios, videoCanvasSize, type ApiMartVideoModelOption, type VideoResolutionTier } from './apiMartVideoModels'
 import OutpaintStudio, { type OutpaintSession } from './OutpaintStudio'
 import { defaultOutpaintInsets, flareModel, geometryError, OutpaintGeometryError, outpaintPrompt, outpaintTargetSize, outpaintWorkFrame, protectedRect, restoreInsets, type OutpaintInsets, type OutpaintJob, type OutpaintProvider, type OutpaintSettings, type OutpaintSide } from './outpaint'
 import { compositeOutpaint, outpaintInputs, rasterSize } from './outpaintCanvas'
@@ -199,7 +200,6 @@ const apiModeOptions: Array<{ value: ApiMode; label: string }> = [
 ]
 type AspectRatioValue = '16:9' | '3:2' | '4:3' | '1:1' | '3:4' | '2:3' | '9:16'
 type ImageResolutionTier = '1K' | '1.5K' | '2K' | '3K' | '4K'
-type VideoResolutionTier = '480p' | '720p' | '768P' | '1080p' | '2K' | '4k'
 
 type ApiConfig = {
   mode: ApiMode
@@ -219,18 +219,6 @@ type ApiMartModelOption = {
   resolutions: ImageResolutionTier[]
   defaultResolution: ImageResolutionTier
   maxReferenceImages: number
-}
-
-type ApiMartVideoModelOption = {
-  id: string
-  label: string
-  resolutions: VideoResolutionTier[]
-  defaultResolution: VideoResolutionTier
-  minDuration: number
-  maxDuration: number
-  defaultDuration: number
-  maxReferenceImages: number
-  maxReferenceVideos: number
 }
 
 type ImageInputSlot = {
@@ -311,6 +299,7 @@ type WorkflowNodeData = {
   model?: string
   imageSize?: ImageResolutionTier
   size?: string
+  transparentBackground?: boolean
   followReferenceSize?: boolean
   referenceSizeInputUrl?: string
   videoResolution?: VideoResolutionTier
@@ -337,6 +326,7 @@ type WorkflowNodeData = {
   onReplaceVideo?: (id: string, file: File) => void
   onGenerate?: (id: string) => void
   onChangeImageModel?: (id: string, model: string) => void
+  onChangeTransparentBackground?: (id: string, enabled: boolean) => void
   onChangeImageSize?: (id: string, imageSize: ImageResolutionTier) => void
   onChangeVideoModel?: (id: string, model: string) => void
   onChangeSize?: (id: string, size: string) => void
@@ -594,6 +584,7 @@ function compilePromptMentions(
   mentions: PromptMentionBinding[] = [],
   referenceImageNodeIds: string[],
   referenceVideoNodeIds: string[],
+  formatReference = (kind: PromptMentionKind, index: number) => `${kind === 'image' ? 'Image' : 'Video'} ${index}`,
 ) {
   const imageIndexByNodeId = new Map(referenceImageNodeIds.map((nodeId, index) => [nodeId, index + 1]))
   const videoIndexByNodeId = new Map(referenceVideoNodeIds.map((nodeId, index) => [nodeId, index + 1]))
@@ -614,18 +605,21 @@ function compilePromptMentions(
       ? imageIndexByNodeId.get(mention.nodeId)
       : videoIndexByNodeId.get(mention.nodeId)
     if (!index) continue
-    compiled = compiled.split(mention.token).join(`${mention.kind === 'image' ? 'Image' : 'Video'} ${index}`)
+    compiled = compiled.replaceAll(mention.token, (token, offset: number) => {
+      const next = compiled[offset + token.length]
+      return next && /[A-Za-z0-9_]/.test(next) ? token : formatReference(mention.kind, index)
+    })
   }
 
   compiled = compiled.replace(/@Image(\d+)\b/g, (token, rawIndex: string) => {
     const index = Number(rawIndex)
     if (!referenceImageNodeIds[index - 1]) throw new Error(`提示词中的 ${token} 没有对应的已连接参考图。`)
-    return `Image ${index}`
+    return formatReference('image', index)
   })
   compiled = compiled.replace(/@Video(\d+)\b/g, (token, rawIndex: string) => {
     const index = Number(rawIndex)
     if (!referenceVideoNodeIds[index - 1]) throw new Error(`提示词中的 ${token} 没有对应的已连接参考视频。`)
-    return `Video ${index}`
+    return formatReference('video', index)
   })
 
   return compiled
@@ -850,62 +844,21 @@ const apiMartModels: ApiMartModelOption[] = [
   },
 ]
 
-const apiMartVideoModels: ApiMartVideoModelOption[] = [
-  {
-    id: 'seedance-2.5',
-    label: 'Seedance 2.5',
-    resolutions: ['480p', '720p', '1080p'],
-    defaultResolution: '720p',
-    minDuration: 4,
-    maxDuration: 30,
-    defaultDuration: 5,
-    maxReferenceImages: 30,
-    maxReferenceVideos: 10,
-  },
-  {
-    id: 'seedance-2.0',
-    label: 'Seedance 2.0',
-    resolutions: ['480p', '720p', '1080p', '4k'],
-    defaultResolution: '720p',
-    minDuration: 4,
-    maxDuration: 15,
-    defaultDuration: 5,
-    maxReferenceImages: 9,
-    maxReferenceVideos: 3,
-  },
-  {
-    id: 'MiniMax-H3',
-    label: 'MiniMax H3',
-    resolutions: ['768P', '2K'],
-    defaultResolution: '2K',
-    minDuration: 4,
-    maxDuration: 15,
-    defaultDuration: 5,
-    maxReferenceImages: 9,
-    maxReferenceVideos: 0,
-  },
-  {
-    id: 'muse-video-ext',
-    label: 'Muse Video',
-    resolutions: ['720p'],
-    defaultResolution: '720p',
-    minDuration: 10,
-    maxDuration: 10,
-    defaultDuration: 10,
-    maxReferenceImages: 9,
-    maxReferenceVideos: 0,
-  },
-]
-
-function findApiMartModel(model: string) {
+function findCanvasImageModel(model: string) {
   // Saved projects used the family name before APIMart split its two variants.
   const modelId = model === 'gpt-image-2.6' ? 'gpt-image-2.6-flare' : model
-  return apiMartModels.find((option) => option.id === modelId) ?? apiMartModels[0]
+  return apiMartModels.find((option) => option.id === modelId) ?? falImageModels.find(option => option.id === modelId) ?? apiMartModels[0]
 }
 
-const falImageModels = apiMartModels.filter(model => falImageEndpoint(model.id)).map(model => ({
-  ...model, maxReferenceImages: falImageReferenceLimit(model.id),
-}))
+const falImageModels: ApiMartModelOption[] = apiMartModels
+  .filter(model => falImageEndpoint(model.id))
+  .flatMap(model => {
+    const option = { ...model, maxReferenceImages: falImageReferenceLimit(model.id) }
+    if (model.id === 'gemini-nano-banana-2.1') {
+      return [option, { ...nanoBanana3Model, resolutions: [...nanoBanana3Model.resolutions] }]
+    }
+    return [option]
+  })
 
 function providerImageModels(mode: ApiMode) {
   if (mode === 'fal') return falImageModels
@@ -947,12 +900,12 @@ function findApiMartVideoModel(model?: string) {
 }
 
 function apiModelDisplayName(model: string) {
-  if (model === 'gpt-image-2.6') return findApiMartModel(model).label
+  if (model === 'gpt-image-2.6') return findCanvasImageModel(model).label
   const apiMartModel = apiMartModels.find((option) => option.id === model)
   if (apiMartModel) return apiMartModel.label
   const apiMartVideoModel = apiMartVideoModels.find((option) => option.id === model)
   if (apiMartVideoModel) return apiMartVideoModel.label
-  return model
+  return falImageModels.find(option => option.id === model)?.label ?? model
 }
 
 function apiProfileStorageKey(mode: ApiMode) {
@@ -1014,13 +967,7 @@ function getReferenceImageRatio(width: number, height: number) {
 const starterPrompt =
   '一张未来感产品海报，深色背景，蓝色霓虹边缘光，主体是一台半透明的智能设备，电影级布光，高细节'
 
-const productRetouchPrompt = `提取原图中的美妆产品，对产品进行商业广告级精修与重新打光。保持产品外形、包装结构、品牌标识、文字内容、原始色彩不变，不改变产品比例、摆放状态和角度。
-
-清除灰尘、指纹、划痕、污渍、毛边、褶皱、包装瑕疵及不必要的杂物，使产品呈现如全新无瑕的状态。校正透视、边缘与轮廓，保证包装细节清晰、自然、精致。
-
-重建专业建模级棚拍光影：重新塑造产品的高光、反射、过渡光与暗部层次，使打光干净、均匀、精确，提高设备的材质的质感和光泽。增强玻璃、金属、塑料、磨砂、陶瓷、纸盒或膏体等材质的真实质感、光泽与细节，高光细腻不过曝，反射真实可控，暗部干净有层次；避免过度锐化、塑料感、失真反光或不真实材质。
-
-将背景更换为纯净高级的纯白色背景，画面简洁、明亮、无杂色、无多余环境元素。若原图产品为浮空展示、悬浮构图或白底电商主图，保持产品浮空或原有状态，不添加地面、台面、投影、倒影或接触阴影；若原图明确为产品放置于地面或台面上，则保留并优化自然、克制的接触阴影与投影，体现稳定落地感。`
+const productRetouchPrompt = promptLibrary.find(item => item.title === '产品精修')?.content ?? ''
 
 const relightGenerationPrompt =
   '以参考图为唯一视觉基础，仅重新调整产品与场景的灯光、高光、反射和明暗层次。严格保持原图中的产品外形、包装结构、品牌标识、文字内容、真实颜色、比例、摆放角度、背景内容与画面构图不变，不添加或删除任何物体。光影自然、干净、可控，高光不过曝，暗部保留材质细节。'
@@ -1245,6 +1192,7 @@ function cleanNode(node: WorkflowNode): WorkflowNode {
     onChangeSize,
     onChangeImageProvider,
     onChangeImageModel,
+    onChangeTransparentBackground,
     onChangeImageSize,
     onChangeVideoModel,
     onChangeVideoResolution,
@@ -1284,6 +1232,7 @@ function cleanNode(node: WorkflowNode): WorkflowNode {
   void onChangeSize
   void onChangeImageProvider
   void onChangeImageModel
+  void onChangeTransparentBackground
   void onChangeImageSize
   void onChangeVideoModel
   void onChangeVideoResolution
@@ -1331,7 +1280,7 @@ function cleanEdge(edge: CanvasEdge): Edge {
 
 // Called on clean project copies after original output metadata has been indexed in history.
 function migrateSavedImageSettings(data: WorkflowNodeData) {
-  const savedModel = (model: string) => model === defaultApiConfig.model ? model : findApiMartModel(model).id
+  const savedModel = (model: string) => model === defaultApiConfig.model ? model : findCanvasImageModel(model).id
   if (data.imageProvider && !imageProviderForMode(data.imageProvider)) delete data.imageProvider
   const retiredOutpaint = data.outpaintProvider && !isApiMode(data.outpaintProvider)
   if (retiredOutpaint) delete data.outpaintProvider
@@ -1756,7 +1705,7 @@ function imageFromResponse(source: unknown) {
   return `data:image/png;base64,${value}`
 }
 
-async function requestGeneratedImage(prompt: string, config: ApiConfig, referenceImageUrls: string[] = [], maskUrl?: string) {
+async function requestGeneratedImage(prompt: string, config: ApiConfig, referenceImageUrls: string[] = [], maskUrl?: string, transparentBackground = false) {
   if (config.mode === 'mock') {
     await new Promise((resolve) => window.setTimeout(resolve, 650))
     return createMockImage(prompt, config.size)
@@ -1764,7 +1713,10 @@ async function requestGeneratedImage(prompt: string, config: ApiConfig, referenc
 
   let imageUrl: string
   if (config.mode === 'fal') {
-    imageUrl = await requestFalImage({ prompt, model: config.model, size: config.size, imageSize: config.imageSize, referenceImageUrls, maskUrl })
+    imageUrl = await requestFalImage({
+      prompt, model: config.model, size: config.size, imageSize: config.imageSize, referenceImageUrls, maskUrl,
+      ...(transparentBackground && config.model === nanoBanana3Model.id ? { background: 'transparent' as const } : {}),
+    })
     if (isLocalCanvas()) {
       try { return await cacheCanvasImage(imageUrl) } catch { return imageUrl }
     }
@@ -1867,7 +1819,7 @@ async function validateReferenceVideoFile(file: File) {
   if (file.size > 100 * 1024 * 1024) throw new Error('单个参考视频不能超过 100 MB。')
   const metadata = await readVideoMetadata(file)
   if (!metadata.duration) throw new Error('无法读取参考视频时长，请重新选择。')
-  if (metadata.duration > 30.05) throw new Error('单个参考视频不能超过 30 秒。')
+  if (metadata.duration > 45.05) throw new Error('单个参考视频不能超过 45 秒。')
   return metadata
 }
 
@@ -2350,7 +2302,9 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   }, [firstReferenceUrl])
   const measurement = referenceMeasurement?.url === firstReferenceUrl ? referenceMeasurement : undefined
   const selectedAspectRatio = getAspectRatioOption(data.size)
-  const frameSize = (isGenerating || !resultUrl ? measurement?.size : viewedVersion?.size) || data.size
+  const isHappyWan = isVideo && data.model === 'happywan-prime'
+  const happyWanSize = isHappyWan ? videoCanvasSize('happywan-prime', data.size || 'auto') : undefined
+  const frameSize = (isGenerating || !resultUrl ? measurement?.size : viewedVersion?.size) || happyWanSize || data.size
   const autoSize = !frameSize || frameSize === 'auto'
   const nodePixelSize = autoSize && !isGenerating && decodedSize && decodedSize.url === resultUrl
     ? decodedSize : parseImageSize(frameSize)
@@ -2365,7 +2319,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   const sourceHeight = data.sourceHeight || 1024
   const configuredModelName = data.model?.trim() || ''
   const usesNodeModelSettings = data.apiMode === 'apimart' || data.apiMode === 'fal'
-  const imageModelConfig = findApiMartModel(configuredModelName)
+  const imageModelConfig = findCanvasImageModel(configuredModelName)
   const selectedImageSize = data.imageSize && imageModelConfig.resolutions.includes(data.imageSize)
     ? data.imageSize
     : data.imageSize || imageModelConfig.defaultResolution
@@ -2406,9 +2360,12 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
       : [{ id: `${videoInputHandlePrefix}1`, index: 1, connected: false }]
     : []
   const totalInputSlots = imageInputSlots.length + videoInputSlots.length
+  const expandedPortHeight = isHappyWan && totalInputSlots > 6 ? (totalInputSlots - 1) * 24 : 0
   const inputPortSpan = Math.min(60, (totalInputSlots - 1) * 12)
   const inputPortStep = totalInputSlots > 1 ? inputPortSpan / (totalInputSlots - 1) : 0
-  const inputPortTop = (rowIndex: number) => `${50 - inputPortSpan / 2 + inputPortStep * rowIndex}%`
+  const inputPortTop = (rowIndex: number) => expandedPortHeight
+    ? `calc(50% + ${rowIndex * 24 - expandedPortHeight / 2}px)`
+    : `${50 - inputPortSpan / 2 + inputPortStep * rowIndex}%`
   const imageSlotSignature = [
     ...imageInputSlots.map((slot) => `${slot.id}:${slot.connected}`),
     ...videoInputSlots.map((slot) => `${slot.id}:${slot.connected}`),
@@ -2433,7 +2390,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
       observer.disconnect()
       window.removeEventListener('resize', ensureVisible)
     }
-  }, [imageSlotSignature, nodeId, updateNodeInternals, panelOpen, data.size, nodeFrameAspectRatio])
+  }, [imageSlotSignature, expandedPortHeight, nodeId, updateNodeInternals, panelOpen, data.size, nodeFrameAspectRatio])
 
   useEffect(() => {
     const nextPrompt = data.prompt || ''
@@ -2672,7 +2629,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
     <div
       ref={cardRef}
       className={`workflow-node ${selected ? 'selected' : ''} ${data.kind}`}
-      style={cardWidth ? { width: cardWidth } : undefined}
+      style={{ width: cardWidth, minHeight: expandedPortHeight ? expandedPortHeight + 40 : undefined }}
       title={mediaDataForCopy(data) ? '按住 Alt 并用鼠标左键拖动，可创建保留提示词的独立副本' : undefined}
     >
       {selected && (isReference || isImage || ((isOutpaint || isRepaint) && shownImageUrl)) && (
@@ -2851,7 +2808,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             </button>
           ) : (
             <img
-              className="node-image"
+              className={`node-image${data.layerElementName || (viewedVersion?.model ?? data.model) === nanoBanana3Model.id ? ' node-image-alpha' : ''}`}
               src={shownImageUrl}
               alt={isReference ? (data.sourceName || data.title) : data.title}
               draggable={false}
@@ -3132,8 +3089,8 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             <GenerationSelect
               label={isVideo ? '视频画面比例' : '图像画面比例'}
               menuLabel="可选画面比例"
-              value={followsReference ? 'reference' : isMuseVideo && data.size === 'auto' ? 'auto' : selectedAspectRatio.size}
-              options={[
+              value={happyWanSize ?? (followsReference ? 'reference' : isMuseVideo && data.size === 'auto' ? 'auto' : selectedAspectRatio.size)}
+              options={isHappyWan ? happyWanAspectRatios.map(({ size, ratio }) => ({ value: size, label: ratio === 'adaptive' ? '自适应' : ratio })) : [
                 ...(isImage ? [{ value: 'reference', label: 'Reference Size' }] : []),
                 ...(isMuseVideo ? [{ value: 'auto', label: '自动（跟随参考图）' }] : []),
                 ...aspectRatioOptions.map((option) => ({ value: option.size, label: option.label })),
@@ -3168,6 +3125,13 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             </button>
           )}
         </div>
+        {isImage && data.apiMode === 'fal' && selectedModelId === nanoBanana3Model.id && (
+          <label className="generation-transparency-setting">
+            <input type="checkbox" role="switch" checked={data.transparentBackground === true} disabled={isGenerating}
+              onChange={event => data.onChangeTransparentBackground?.(nodeId, event.target.checked)} />
+            透明背景 PNG
+          </label>
+        )}
         {followsReference && (
           <div className="generation-panel-hint reference-size-hint" role="status">
             {!firstReferenceUrl ? '将参考图连接到 Image 1 后即可生成'
@@ -3189,6 +3153,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
           </div>
         )}
         {isMuseVideo && <p className="generation-panel-hint">最多 9 张参考图 · 原始大小合计 ≤ 11 MiB · 不支持参考视频</p>}
+        {isHappyWan && <p className="generation-panel-hint">最多 50 张参考图、10 段参考视频，每段至少 2 秒，合计最多 45 秒。</p>}
       </section>
     )}
     </div>
@@ -3779,9 +3744,9 @@ export default function App() {
         updateNodeData(nodeId, { followReferenceSize: true })
         return
       }
-      const ratio = getAspectRatioOption(size)
+      const ratio = happyWanAspectRatio(size)?.ratio ?? getAspectRatioOption(size).label
       updateNodeData(nodeId, { size, followReferenceSize: undefined })
-      setToast(size === 'auto' ? '画面比例已设为自动：有图时跟随参考图，纯文字生成默认 16:9。' : `尺寸比例已设为 ${ratio.label}（${size}）。`)
+      setToast(size === 'auto' ? '画面比例已设为自动。' : `尺寸比例已设为 ${ratio}（${size}）。`)
     },
     [updateNodeData],
   )
@@ -3795,7 +3760,7 @@ export default function App() {
 
   const changeNodeImageModel = useCallback(
     (nodeId: string, modelId: string) => {
-      const model = findApiMartModel(modelId)
+      const model = findCanvasImageModel(modelId)
       updateNodeData(nodeId, {
         model: model.id,
         imageSize: model.defaultResolution,
@@ -3809,7 +3774,7 @@ export default function App() {
   const changeNodeImageSize = useCallback(
     (nodeId: string, imageSize: ImageResolutionTier) => {
       const node = nodes.find((item) => item.id === nodeId)
-      const model = findApiMartModel(nodeImageConfig(apiConfig, node?.data).model)
+      const model = findCanvasImageModel(nodeImageConfig(apiConfig, node?.data).model)
       const nextImageSize = model.resolutions.includes(imageSize) ? imageSize : model.defaultResolution
       updateNodeData(nodeId, { imageSize: nextImageSize, error: undefined })
       setToast(`图像清晰度已设为 ${nextImageSize}。`)
@@ -3829,8 +3794,7 @@ export default function App() {
         model: model.id,
         videoResolution: model.defaultResolution,
         videoDuration: model.defaultDuration,
-        ...(model.id !== 'muse-video-ext' && node?.data.size === 'auto'
-          ? { size: '1536x864' } : {}),
+        size: videoCanvasSize(model.id, node?.data.size || apiConfig.size),
         ...(requirements && (requirements.images > model.maxReferenceImages || requirements.videos > model.maxReferenceVideos)
           ? { referenceRequirements: undefined } : {}),
         error: undefined,
@@ -3839,7 +3803,7 @@ export default function App() {
         `视频模型已切换为 ${model.label}，最多 ${model.maxReferenceImages} 张参考图${model.maxReferenceVideos ? `、${model.maxReferenceVideos} 个参考视频` : '，不支持参考视频'}。${removedCount ? `已断开 ${removedCount} 条超限或不支持的连线，原素材节点保留。` : ''}`,
       )
     },
-    [edges, nodes, setEdges, updateNodeData],
+    [apiConfig.size, edges, nodes, setEdges, updateNodeData],
   )
 
   const changeNodeVideoResolution = useCallback(
@@ -4052,7 +4016,7 @@ export default function App() {
     }
   }, [])
 
-  async function finishLayerSplit(nodeId: string, job: LayerSplitJob) {
+  async function finishLayerSplit(nodeId: string, job: LayerSplitJob, sourceImageUrl: string) {
     if (activeLayerRunsRef.current.has(nodeId)) return
     const controller = new AbortController()
     activeLayerRunsRef.current.set(nodeId, controller)
@@ -4061,7 +4025,7 @@ export default function App() {
     try {
       const layerDocument = await collectLayerSplit(job, text => {
         setLayerJobProgress(current => ({ ...current, [nodeId]: text }))
-      }, controller.signal)
+      }, controller.signal, sourceImageUrl)
       const canvas = await renderLayerDocument(layerDocument)
       const imageUrl = await cacheCanvasImage(canvas.toDataURL('image/png'))
       if (controller.signal.aborted) return
@@ -4086,14 +4050,18 @@ export default function App() {
     const source = nodes.find(node => node.id === layerSplitSession?.nodeId)
     if (!source) throw new Error('原图已不在画布中，请重新打开。')
     const sourceImageUrl = await cacheCanvasImage(input.imageUrl)
-    const result = await layerRequest<{ requestId: string }>('submit', input)
-    const job: LayerSplitJob = { requestId: result.requestId, numLayers: input.numLayers, width: input.width, height: input.height, caption: input.caption }
+    const prepared = await prepareNanoLayerInput(input.imageUrl, input.width, input.height)
+    const result = await layerRequest<{ requestId: string }>('submit', {
+      ...input, model: nanoDecompositionModel, imageUrl: prepared.imageUrl, aspectRatio: prepared.aspectRatio,
+    })
+    const job: LayerSplitJob = { requestId: result.requestId, width: input.width, height: input.height, numLayers: input.numLayers,
+      model: nanoDecompositionModel, caption: input.caption, layerDescriptions: input.layerDescriptions, frame: prepared.frame }
     const nodeId = id('layer-result')
     const resultNode: WorkflowNode = {
       id: nodeId, type: 'workflow', selected: true,
       position: findImageResultPosition(source, nodes, input, 450),
       data: {
-        kind: 'image', title: '分层结果', model: 'Qwen-Image-Layered', status: 'generating', sourceImageUrl,
+        kind: 'image', title: '分层结果', model: nanoBanana3Model.id, imageProvider: 'fal', status: 'generating', sourceImageUrl,
         layerSplitJob: job, sourceWidth: input.width, sourceHeight: input.height, size: `${input.width}x${input.height}`,
         sourceName: source.data.sourceName || source.data.title, createdAt: new Date().toLocaleString('zh-CN'),
       },
@@ -4103,9 +4071,9 @@ export default function App() {
       id: id('edge'), source: source.id, sourceHandle: 'output', target: nodeId, targetHandle: `${imageInputHandlePrefix}1`,
     }])
     setSelectedNodeId(nodeId)
-    setLayerSplitSession({ nodeId, sourceImageUrl: input.imageUrl })
+    setLayerSplitSession({ nodeId, sourceImageUrl })
     markDirty()
-    void finishLayerSplit(nodeId, job)
+    void finishLayerSplit(nodeId, job, sourceImageUrl)
   }
 
   async function saveLayerSplit(doc: LayerDocument) {
@@ -4678,6 +4646,7 @@ export default function App() {
         onChangeImageModel: nodeModels ? changeNodeImageModel : (_nodeId: string, model: string) => updateApiConfig({ model }),
         onChangeImageSize: nodeModels ? changeNodeImageSize : (_nodeId: string, imageSize: ImageResolutionTier) => updateApiConfig({ imageSize }),
         onChangeVideoModel: changeNodeVideoModel,
+        onChangeTransparentBackground: (id: string, enabled: boolean) => updateNodeData(id, { transparentBackground: enabled }),
         onChangeSize: changeNodeSize,
         onChangeVideoResolution: changeNodeVideoResolution,
         onChangeVideoDuration: changeNodeVideoDuration,
@@ -4814,7 +4783,7 @@ export default function App() {
         orderedPrompt,
         ownLightDirection.enabled ? ownLightDirection : connectedLightDirection,
       )
-      const generatedUrl = await requestGeneratedImage(lightAdjustedPrompt, configForNode, referenceImageUrls)
+      const generatedUrl = await requestGeneratedImage(lightAdjustedPrompt, configForNode, referenceImageUrls, undefined, node.data.transparentBackground)
       if (project !== generationProjectRef.current) return
       const imageUrl = reference ? await fitImageToExactSize(generatedUrl, reference.width, reference.height, 'cover') : generatedUrl
       if (project !== generationProjectRef.current) return
@@ -4911,9 +4880,11 @@ export default function App() {
       })
     const referenceVideoUrls = referenceVideoSources.map(({ sourceNode }) => sourceNode.data.videoUrl as string)
     const trimmed = generationPromptText(node.data)
+    const videoModel = findApiMartVideoModel(node.data.model || apiConfig.videoModel)
+    const isHappyWan = videoModel.id === 'happywan-prime'
 
-    if (!trimmed) {
-      updateNodeData(nodeId, { status: 'error', error: '请在视频生成框下方填写提示词。' })
+    if (!trimmed && !(isHappyWan && (referenceImageUrls.length || referenceVideoUrls.length))) {
+      updateNodeData(nodeId, { status: 'error', error: isHappyWan ? '请填写提示词，或连接至少一个参考素材。' : '请在视频生成框下方填写提示词。' })
       return
     }
 
@@ -4930,8 +4901,7 @@ export default function App() {
       return
     }
 
-    const outputSize = node.data.size || apiConfig.size || defaultApiConfig.size
-    const videoModel = findApiMartVideoModel(node.data.model || apiConfig.videoModel)
+    const outputSize = videoCanvasSize(videoModel.id, node.data.size || apiConfig.size || defaultApiConfig.size)
     const videoResolution = node.data.videoResolution && videoModel.resolutions.includes(node.data.videoResolution)
       ? node.data.videoResolution
       : videoModel.defaultResolution
@@ -4954,7 +4924,11 @@ export default function App() {
       (total, { sourceNode }) => total + (sourceNode.data.videoDurationSeconds || 0),
       0,
     )
-    const maxReferenceDuration = videoModel.id === 'seedance-2.0' ? 15 : 30
+    if (isHappyWan && referenceVideoSources.some(({ sourceNode }) => sourceNode.data.videoDurationSeconds !== undefined && sourceNode.data.videoDurationSeconds < 2)) {
+      updateNodeData(nodeId, { status: 'error', error: 'HappyWan Prime 的每段参考视频至少需要 2 秒。' })
+      return
+    }
+    const maxReferenceDuration = videoModel.maxDuration
     if (referenceVideoDuration > maxReferenceDuration + 0.05) {
       updateNodeData(nodeId, {
         status: 'error',
@@ -4969,6 +4943,7 @@ export default function App() {
         node.data.promptMentions || [],
         referenceImageSources.map(({ sourceNode }) => sourceNode.id),
         referenceVideoSources.map(({ sourceNode }) => sourceNode.id),
+        isHappyWan ? (kind, index) => `${kind === 'image' ? '图' : '视频'}${index}` : undefined,
       )
     } catch (error) {
       const message = error instanceof Error ? error.message : '提示词引用校验失败'
@@ -4996,7 +4971,7 @@ export default function App() {
     })
 
     try {
-      const orderedPrompt = promptWithReferenceVideoOrder(
+      const orderedPrompt = isHappyWan ? compiledPrompt : promptWithReferenceVideoOrder(
         promptWithReferenceImageOrder(compiledPrompt, referenceImageUrls.length),
         referenceVideoUrls.length,
       )
@@ -5089,12 +5064,21 @@ export default function App() {
       for (let index = 0; index < validOperations.length; index += 1) {
         const operation = validOperations[index]
         setToast(`正在处理 ${operation.label}（${index + 1}/${validOperations.length}）…`)
+        const referenceImageUrl = await imageAsDataUrl(workingImageUrl)
+        if (configForNode.mode === 'fal' && configForNode.model === nanoBanana3Model.id) {
+          const edited = await editMaskedElement(referenceImageUrl, await imageAsDataUrl(operation.maskUrl),
+            async (imageUrl, maskUrl, size, transparent) => {
+              const generated = await requestGeneratedImage(operation.prompt.trim(), { ...configForNode, size }, [imageUrl], maskUrl, transparent)
+              return imageAsDataUrl(generated)
+            })
+          workingImageUrl = await cacheCanvasImage(edited).catch(() => edited)
+          continue
+        }
         const coloredMaskUrl = await recolorRepaintMask(operation.maskUrl, 'blue')
         const stepPrompt = repaintPromptWithColor(
           `${operation.label}附近的局部修改：${operation.prompt.trim()}。只处理蓝色蒙版覆盖范围，保持其它区域的内容、构图、光影和细节不变。`,
           'blue',
         )
-        const referenceImageUrl = await imageAsDataUrl(workingImageUrl)
         const generatedImageUrl = await requestGeneratedImage(stepPrompt, configForNode, [referenceImageUrl, coloredMaskUrl])
         workingImageUrl = await compositeRepaintResult(workingImageUrl, generatedImageUrl, coloredMaskUrl)
       }
@@ -5651,7 +5635,7 @@ export default function App() {
         size,
         ...(kind === 'image'
           ? { imageProvider: imageProviderForMode(apiConfig.mode), model: apiConfig.model, imageSize: apiConfig.imageSize, lightDirection: { ...defaultLightDirection } }
-          : { model: videoModel.id, videoResolution: videoModel.defaultResolution, videoDuration: videoModel.defaultDuration }),
+          : { model: videoModel.id, size: videoCanvasSize(videoModel.id, size), videoResolution: videoModel.defaultResolution, videoDuration: videoModel.defaultDuration }),
         createdAt: new Date().toLocaleString('zh-CN'),
       },
     }
@@ -5718,6 +5702,7 @@ export default function App() {
         lightDirection: options.outputKind === 'image' ? { ...defaultLightDirection } : undefined,
         size: apiConfig.size || defaultApiConfig.size,
         ...(videoDefaults && {
+          size: videoCanvasSize(videoDefaults.id, apiConfig.size || defaultApiConfig.size),
           videoResolution: videoDefaults.defaultResolution,
           videoDuration: videoDefaults.defaultDuration,
         }),
@@ -7005,7 +6990,7 @@ export default function App() {
             onFineDraft={saveFineLayerDraft}
             onCreateFine={createFineLayerResult}
             onRun={submitLayerSplit}
-            onResume={() => { if (layerSplitNode.data.layerSplitJob) void finishLayerSplit(layerSplitNode.id, layerSplitNode.data.layerSplitJob) }}
+            onResume={() => { if (layerSplitNode.data.layerSplitJob) void finishLayerSplit(layerSplitNode.id, layerSplitNode.data.layerSplitJob, layerSplitSession.sourceImageUrl) }}
             onSave={saveLayerSplit}
             onExtract={extractLayerToCanvas}
             onClose={() => setLayerSplitSession(null)}

@@ -20,12 +20,17 @@ export function falTaskId(value: unknown) {
 // even when submission uses a nested endpoint such as /sunburst/edit.
 export async function falQueueRequest(fetchUpstream: (url: string, init?: RequestInit) => Promise<Response>, modelPath: string, key: string, operation: string, body?: unknown) {
   const base = operation ? modelPath.split('/').slice(0, 2).join('/') : modelPath
-  const response = await fetchUpstream(`https://queue.fal.run/${base}${operation}`, {
+  const request = (path: string) => fetchUpstream(`https://queue.fal.run/${path}${operation}`, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { Authorization: `Key ${key}`, 'Content-Type': 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     redirect: 'error', signal: AbortSignal.timeout(60_000),
   })
+  let response = await request(base)
+  if (operation && body === undefined && response.status === 404 && modelPath.startsWith('google/nano-banana-3/')) {
+    await response.body?.cancel()
+    response = await request(modelPath)
+  }
   const data = await response.json().catch(() => null) as Record<string, unknown> | null
   if (response.status === 401) throw new FalQueueError('fal 身份验证失败，请在顶部 API 设置 → fal 专项服务更新密钥。', 401)
   if (response.status === 403) throw new FalQueueError('fal 拒绝访问，请检查该密钥的调用权限和账户状态。', 403)

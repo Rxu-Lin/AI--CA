@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { createRequire } from 'node:module'
 import ts from 'typescript'
+import { nanoBanana3Model } from '../src/falImageModels.ts'
+import { apiMartVideoModels, videoCanvasSize } from '../src/apiMartVideoModels.ts'
 
 const source = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
 const require = createRequire(import.meta.url)
@@ -29,7 +31,7 @@ function helpers(names, dependencies = {}) {
   }
   visit(ast)
   assert.equal(functions.length, names.length)
-  const context = vm.createContext({ require, exports: {}, generationPromptText, ...versionsModule.exports, ...dependencies })
+  const context = vm.createContext({ require, exports: {}, generationPromptText, videoCanvasSize, ...versionsModule.exports, ...dependencies })
   vm.runInContext(compile(functions.join('\n')), context)
   return context
 }
@@ -87,6 +89,9 @@ test('@ references belong to the current generation node and follow port order',
   const edges = [edge('bi', 'b', 'i', 'image-2'), edge('ai', 'a', 'i', 'image-1'), edge('cv', 'clip', 'v', 'video-1')]
   assert.deepEqual(plain(context.promptMentionOptionsForNode('i', nodes, edges).map(value => [value.token, value.nodeId])), [['@Image1', 'a'], ['@Image2', 'b']])
   assert.deepEqual(plain(context.promptMentionOptionsForNode('v', nodes, edges).map(value => [value.token, value.nodeId])), [['@Video1', 'clip']])
+  // A bound first slot must not rewrite a manually typed two-digit slot before validation.
+  const binding = { token: '@Image1', kind: 'image', nodeId: 'a' }
+  assert.throws(() => context.compilePromptMentions('@Image1 @Image10', [binding], ['a'], []), /@Image10/)
 })
 
 function generationHarness(kind, prompt) {
@@ -175,6 +180,33 @@ test('a canvas can run mixed image providers and serialize each node without cop
   const saved = plain(context.nodes.map(cleanNode))
   assert.deepEqual(saved.map(n => n.data.imageProvider), ['fal', 'apimart'])
   assert.ok(saved.every(n => !('apiKey' in n.data) && !('endpoint' in n.data) && n.data.status === 'done'))
+})
+
+test('a fal node Run forwards its saved transparent PNG choice only for Nano Banana 3', async () => {
+  const { context } = generationHarness('image', '透明底的产品')
+  const other = { ...nanoBanana3Model, id: 'gemini-3-pro-image-preview' }
+  context.falImageModels = [other, nanoBanana3Model]
+  context.apiConfig = { ...context.apiConfig, mode: 'fal', model: other.id }
+  const received = []
+  const request = helpers(['requestGeneratedImage'], {
+    nanoBanana3Model, requestFalImage: async payload => {
+      received.push(plain(payload))
+      return '/result.png'
+    }, isLocalCanvas: () => true, cacheCanvasImage: async url => url,
+  })
+  context.requestGeneratedImage = request.requestGeneratedImage
+  Object.assign(context.nodes[0].data, { imageProvider: 'fal', model: nanoBanana3Model.id, imageSize: '2K', transparentBackground: true })
+  await context.generateImageInNode('output')
+  const { cleanNode } = helpers(['cleanNode'])
+  assert.equal(cleanNode(context.nodes[0]).data.transparentBackground, true)
+  context.nodes[0].data.model = other.id
+  await context.generateImageInNode('output')
+  context.nodes[0].data.model = nanoBanana3Model.id
+  context.nodes[0].data.transparentBackground = false
+  await context.generateImageInNode('output')
+  assert.deepEqual(received.map(p => [p.model, p.background, p.imageSize]), [
+    [nanoBanana3Model.id, 'transparent', '2K'], [other.id, undefined, '2K'], [nanoBanana3Model.id, undefined, '2K'],
+  ])
 })
 
 test('Reference Size follows Image 1 through replacement and keeps exact sizes on each output version', async () => {
@@ -274,6 +306,32 @@ test('empty-canvas starters connect one reference and use the selected model and
     assert.equal(context.edges.length, 1)
     assert.deepEqual(plain(context.edges[0]), edge(context.edges[0].id, reference.id, output.id, 'image-1'))
   }
+})
+
+test('HappyWan canvas uses numbered media in port order, accepts media alone, and validates clip durations', async () => {
+  const { context, requests } = generationHarness('video', '@Image2 跟随 @Video1，保留 @Image1')
+  context.findApiMartVideoModel = id => apiMartVideoModels.find(model => model.id === id)
+  Object.assign(context.nodes[0].data, { model: 'happywan-prime', size: '2016x864' })
+  context.nodes.push(node('a', 'reference', { imageUrl: '/a.png' }), node('b', 'reference', { imageUrl: '/b.png' }),
+    node('clip', 'video-reference', { videoUrl: '/clip.mp4', videoDurationSeconds: 40 }))
+  context.edges = [edge('b', 'b', 'output', 'image-2'), edge('clip', 'clip', 'output', 'video-1'), edge('a', 'a', 'output', 'image-1')]
+  await context.generateVideoInNode('output')
+  assert.equal(requests[0][0], '图2 跟随 视频1，保留 图1')
+  assert.equal(requests[0][1].videoModel, 'happywan-prime')
+  assert.equal(requests[0][1].size, '2016x864')
+  assert.deepEqual(plain(requests[0].slice(2)), [['/a.png', '/b.png'], ['/clip.mp4']])
+  assert.equal(context.history[0].model, 'happywan-prime')
+  context.nodes[0].data.prompt = ''
+  await context.generateVideoInNode('output')
+  assert.equal(requests[1][0], '')
+  context.nodes.push(node('second', 'video-reference', { videoUrl: '/second.mp4', videoDurationSeconds: 6 }))
+  context.edges.push(edge('second', 'second', 'output', 'video-2'))
+  await context.generateVideoInNode('output')
+  assert.match(context.nodes[0].data.error, /45 秒/)
+  context.nodes.at(-1).data.videoDurationSeconds = 1
+  await context.generateVideoInNode('output')
+  assert.match(context.nodes[0].data.error, /至少需要 2 秒/)
+  assert.equal(requests.length, 2)
 })
 
 test('saved video nodes still enforce their stored image and video requirements', async () => {
@@ -481,8 +539,9 @@ test('importing during a rerun restores the last usable media and leaves an edit
 test('import migrates editable image settings while preserving the original media, version model and other tools', () => {
   const fallback = { id: 'gemini-3-pro-image-preview', label: 'Nano Banana Pro' }
   const ctx = helpers(['normalizeImportedProject', 'migrateSavedImageSettings', 'isApiMode', 'imageProviderForMode',
-    'cleanNode', 'cleanEdge', 'findApiMartModel', 'apiModelDisplayName'], {
+    'cleanNode', 'cleanEdge', 'findCanvasImageModel', 'apiModelDisplayName'], {
     migrateLegacyPromptNodes, normalizeImageInputEdges: edges => edges, defaultApiConfig: { model: 'local-simulated' },
+    falImageModels: [nanoBanana3Model],
     apiMartModels: [fallback, { id: 'gpt-image-2.6-flare', label: 'GPT Image 2.6 Flare' }], flareModel: 'gpt-image-2.6-flare',
   })
   const source = { nodes: [
@@ -528,13 +587,25 @@ test('image and video show all generation controls in the active floating panel 
     getAspectRatioOption: () => aspectRatio, aspectRatioOptions: [aspectRatio],
     defaultApiConfig: { size: '1024x1024' },
     defaultOutpaintInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
-    findApiMartModel: () => model, findApiMartVideoModel: () => model,
+    findCanvasImageModel: id => id === nanoBanana3Model.id ? nanoBanana3Model : model, findApiMartVideoModel: () => model,
+    falImageModels: [model, nanoBanana3Model],
+    nanoBanana3Model,
     apiMartModels: [model], apiMartVideoModels: [model], apiModelDisplayName: () => 'Test Model',
   })
   for (const kind of ['image', 'video']) {
     const props = {
       id: kind, selected: true,
       data: { kind, title: kind, status: 'idle', apiMode: 'mock', prompt: '当前节点的提示词' },
+    }
+    if (kind === 'image') {
+      for (const [apiMode, selectedModel, transparentOption] of [
+        ['fal', nanoBanana3Model.id, true], ['fal', model.id, false], ['apimart', model.id, false],
+      ]) {
+        const data = { ...props.data, apiMode, model: selectedModel, transparentBackground: true }
+        const markup = renderToStaticMarkup(React.createElement(context.WorkflowCard, { ...props, data }))
+        assert.equal(markup.includes('透明背景 PNG'), transparentOption)
+        if (transparentOption) assert.match(markup, /type="checkbox" role="switch" checked=""/)
+      }
     }
     const hidden = renderToStaticMarkup(React.createElement(context.WorkflowCard, { ...props, selected: false }))
     assert.doesNotMatch(hidden, /<textarea|generation-panel|运行生成|运行视频生成|图像生成模型|视频生成模型/)

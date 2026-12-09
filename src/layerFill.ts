@@ -1,3 +1,5 @@
+import { nanoBanana3Model } from './falImageModels.ts'
+
 export type FillProvider = 'apimart' | 'fal'
 export type FillSelection = { provider: FillProvider; model: string }
 export type ApiMartAccess = { endpoint: string; apiKey: string }
@@ -12,7 +14,8 @@ export type LayerFillOptions = {
 export type FillFrame = { width: number; height: number; x: number; y: number; contentWidth: number; contentHeight: number }
 
 export function usesNativeFillMask(provider: FillProvider, model: string) {
-  return provider === 'fal' ? model.startsWith('gpt-image-') : /^gpt-image-2\.6-(flare|sunburst)$/.test(model)
+  if (provider === 'fal') return model === nanoBanana3Model.id || model.startsWith('gpt-image-')
+  return /^gpt-image-2\.6-(flare|sunburst)$/.test(model)
 }
 
 export function fillInstruction(kind: 'background' | 'layer', prompt: string, maskReference: boolean) {

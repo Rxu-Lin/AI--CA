@@ -9,7 +9,7 @@ import ts from 'typescript'
 import { createCanvas, Image, ImageData } from '@napi-rs/canvas'
 import { initializeCanvas, writePsd, readPsd } from 'ag-psd'
 import { createLayerSplitService } from '../server/layerSplitPlugin.ts'
-import { createFineDocument, extractFineElement, imageCanvas, maskCanvas, readMask, prepareFillInputs, patchRasterLayer, rasterLayerCanvas, mapFineDraftImages, emptyFineDraft, undoLayerFill } from '../src/fineLayerDocument.ts'
+import { createFineDocument, editMaskedElement, extractFineElement, imageCanvas, maskCanvas, readMask, prepareFillInputs, patchRasterLayer, rasterLayerCanvas, mapFineDraftImages, emptyFineDraft, undoLayerFill } from '../src/fineLayerDocument.ts'
 import { buildLayerPsd, renderLayerDocument } from '../src/layerDocument.ts'
 import { collectFineTask, submitFineFill } from '../src/layerSplitClient.ts'
 
@@ -94,6 +94,56 @@ test('fal reference-based fills submit the selected edit endpoint with a guide, 
   }
 })
 
+test('Nano Banana 3 layer repair submits one reference with a native mask and selects the target alpha mode', async () => {
+  const model = 'google/nano-banana-3'
+  const h = await harness(Array(3).fill({ request_id: 'nano-fill-test' }))
+  for (const task of [{ task: 'background' }, { task: 'layer' }, { task: 'layer', background: 'opaque' }]) {
+    await h.service.editSubmit({ apiKey: 'test', imageUrl: sourceUrl, maskUrl, model, size: '3:2', ...task })
+  }
+  assert.deepEqual(h.calls.map(c => c.body.background), ['opaque', 'transparent', 'opaque'])
+  for (const { url, body } of h.calls) {
+    assert.equal(url, 'https://queue.fal.run/google/nano-banana-3/edit')
+    assert.deepEqual(body.image_urls, [sourceUrl]); assert.equal(body.mask_url, maskUrl)
+    assert.equal(body.aspect_ratio, '3:2'); assert.equal(body.resolution, '2K'); assert.equal(body.output_format, 'png')
+    for (const key of ['image_size', 'quality', 'enable_safety_checker']) assert.equal(Object.hasOwn(body, key), false)
+  }
+})
+
+test('native element edits enlarge the preview mask and composite generated alpha only into selected original pixels', async () => {
+  const selection = createCanvas(width / 2, height / 2), s = selection.getContext('2d')
+  s.fillStyle = '#22d3ee'; s.fillRect(2, 0, 4, 8)
+  s.globalAlpha = 0.5; s.fillRect(6, 0, 3, 8)
+  const selectionUrl = selection.toDataURL('image/png')
+  const patch = createCanvas(width, height), g = patch.getContext('2d')
+  g.fillStyle = '#ee22aa'; g.fillRect(0, 0, width, height)
+  g.clearRect(0, 0, width, height / 2)
+  let calls = 0
+  const output = await editMaskedElement(sourceUrl, selectionUrl, async (imageUrl, binaryUrl, ratio, transparent) => {
+    calls++
+    assert.equal(ratio, '3:2'); assert.equal(imageUrl, sourceUrl); assert.equal(transparent, false)
+    const binary = rgba(await imageCanvas(binaryUrl, width, height))
+    assert.deepEqual([...binary.slice(0, 4)], [0, 0, 0, 255])
+    assert.deepEqual([...binary.slice(7 * 4, 7 * 4 + 4)], [255, 255, 255, 255])
+    for (let i = 0; i < binary.length; i += 4) {
+      assert.ok(binary[i] === 0 || binary[i] === 255)
+      assert.equal(binary[i + 3], 255)
+    }
+    return patch.toDataURL('image/png')
+  })
+  assert.equal(calls, 1)
+  const final = rgba(await imageCanvas(output, width, height))
+  const pixel = (data, x, y) => [...data.slice(4 * (y * width + x), 4 * (y * width + x + 1))]
+  for (const x of [0, width - 1]) for (let y = 0; y < height; y++) assert.deepEqual(pixel(final, x, y), pixel(pixels.data, x, y))
+  assert.equal(pixel(final, 7, 3)[3], 0)
+  assert.deepEqual(pixel(final, 7, height - 2), [238, 34, 170, 255])
+  assert.ok(Math.abs(pixel(final, 14, 3)[3] - 128) <= 1)
+  await editMaskedElement(output, selectionUrl, async (_image, _mask, _size, transparent) => {
+    assert.equal(transparent, true)
+    return output
+  })
+  await assert.rejects(editMaskedElement(sourceUrl, createCanvas(1, 1).toDataURL('image/png'), () => assert.fail('empty mask sent')), /选区为空/)
+})
+
 test('API Mart fills keep their own model, references, credentials and task id', async () => {
   const config = { apiKey: 'test-mart', endpoint: 'https://example.invalid/v1/images/generations' }
   const jobs = [], reads = []
@@ -127,15 +177,15 @@ test('native and reference-guided edits align the padded mask and preserve the o
   assert.equal(fal.size, 'auto'); assert.equal(fal.frame, undefined); assert.equal(fal.imageUrl, sourceUrl)
   assert.deepEqual(await readMask(fal.maskUrl, width, height), mask)
   const element = await extractFineElement(sourceUrl, maskUrl, width, height, [], '产品')
-  for (const model of ['gpt-image-2.6-flare', 'gemini-3-pro-image-preview']) {
-    const input = await prepareFillInputs(original, mask, { provider: 'apimart', model }, '1:1')
+  for (const choice of [{ provider: 'apimart', model: 'gpt-image-2.6-flare' }, { provider: 'apimart', model: 'gemini-3-pro-image-preview' }, { provider: 'fal', model: 'google/nano-banana-3' }]) {
+    const input = await prepareFillInputs(original, mask, choice, '1:1')
     assert.deepEqual(await readMask(input.originalMaskUrl, width, height), mask)
     const frame = input.frame
     assert.deepEqual(frame, { width: 24, height: 24, x: 0, y: 4, contentWidth: width, contentHeight: height })
     const projected = rgba(await imageCanvas(input.maskUrl, frame.width, frame.height, true))
     for (let y = 0; y < frame.height; y++) for (let x = 0; x < frame.width; x++) {
       const position = (y * frame.width + x) * 4, value = mask[(y - frame.y) * width + x] ?? 0
-      if (model.startsWith('gpt')) assert.equal(projected[position + 3], 255 - value)
+      if (choice.model.startsWith('gpt')) assert.equal(projected[position + 3], 255 - value)
       else assert.deepEqual([...projected.slice(position, position + 4)], [value, value, value, 255])
     }
     // A source patterned by XY catches any lost padding or one-pixel crop offset.

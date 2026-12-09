@@ -7,9 +7,10 @@ type FalImageInput = {
   imageSize: string
   referenceImageUrls: string[]
   maskUrl?: string
+  background?: 'transparent'
 }
 
-async function readFalImageTask<T>(operation: 'status' | 'result', task: { model: string; requestId: string }) {
+async function readFalImageTask<T>(operation: 'status' | 'result', task: { model: string; requestId: string; edit?: boolean }) {
   for (let attempt = 0; ; attempt++) {
     try {
       return await falRequest<T>(`/api/fal/images/${operation}`, task, 70_000, '读取 fal 生成任务失败')
@@ -24,7 +25,7 @@ async function readFalImageTask<T>(operation: 'status' | 'result', task: { model
 
 export async function requestFalImage(input: FalImageInput) {
   const { requestId } = await falRequest<{ requestId: string }>('/api/fal/images/submit', input, 150_000, '提交 fal 生图失败')
-  const task = { model: input.model, requestId }
+  const task = { model: input.model, requestId, edit: input.referenceImageUrls.length > 0 }
   const deadline = Date.now() + 20 * 60_000
   try {
     while (Date.now() < deadline) {

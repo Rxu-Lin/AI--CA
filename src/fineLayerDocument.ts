@@ -1,5 +1,6 @@
 import { loadLayerImage, validateLayerDocument, type LayerDocument, type RasterLayer } from './layerDocument.ts'
 import { fillFrame, usesNativeFillMask, type FillFrame, type FillProvider, type FillSelection } from './layerFill.ts'
+import { nanoBanana3Model, nearestFalAspectRatio } from './falImageModels.ts'
 
 export type MaskPoint = { x: number; y: number; label: 0 | 1 }
 export type MaskBox = { x: number; y: number; width: number; height: number }
@@ -9,7 +10,8 @@ export type FineTask = {
   provider?: FillProvider
   model: string
   frame?: FillFrame
-  kind: 'segment' | 'background' | 'layer'
+  kind: 'segment' | 'background' | 'layer' | 'cutout'
+  cutoutPlacement?: 'original' | 'centered'
   imageUrl: string
   maskUrl?: string
   resultImageUrl?: string
@@ -17,6 +19,7 @@ export type FineTask = {
   targetLayerId?: string
 }
 export type FineLayerDraft = {
+  cutoutPlacement?: 'original' | 'centered'
   version: 1
   targetLayerId?: string
   name: string
@@ -49,6 +52,11 @@ export async function imageCanvas(url: string, width: number, height: number, ma
   return canvas
 }
 export function canvasPixels(canvas: HTMLCanvasElement) { return canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height) }
+export function hasTransparentPixels(canvas: HTMLCanvasElement) {
+  const pixels = canvasPixels(canvas).data
+  for (let i = 3; i < pixels.length; i += 4) if (pixels[i] < 255) return true
+  return false
+}
 
 // Masks are opaque black/white PNGs. Binarization makes complementary cutouts
 // recompose to the exact source pixels, avoiding double-alpha edge darkening.
@@ -72,7 +80,7 @@ export async function prepareFillInputs(source: { url: string; width: number; he
   const binary = maskCanvas(mask, width, height)
   let imageUrl = source.url, maskImage = binary
   const native = usesNativeFillMask(choice.provider, choice.model)
-  const autoSize = choice.provider === 'fal' && native
+  const autoSize = choice.provider === 'fal' && native && choice.model !== nanoBanana3Model.id
   const frame = autoSize ? undefined : fillFrame(width, height, ratio)
   if (frame && (frame.width !== width || frame.height !== height)) {
     const photo = layerCanvas(frame.width, frame.height)
@@ -124,6 +132,35 @@ async function generatedCanvas(url: string, width: number, height: number, frame
   } else ctx.drawImage(image, 0, 0, width, height)
   return canvas
 }
+// fal requires a binary mask. Keep the original feathered alpha for the final composite.
+export async function editMaskedElement(sourceUrl: string, selectionUrl: string,
+  generate: (imageUrl: string, maskUrl: string, ratio: string, transparent: boolean) => Promise<string>) {
+  const [sourceImage, selection] = await Promise.all([loadLayerImage(sourceUrl), loadLayerImage(selectionUrl)])
+  const width = sourceImage.naturalWidth, height = sourceImage.naturalHeight
+  const canvas = layerCanvas(width, height), ctx = canvas.getContext('2d')!
+  // Large originals are annotated on a downscaled preview. Project its mask to the original coordinate space.
+  ctx.drawImage(selection, 0, 0, width, height)
+  const alpha = canvasPixels(canvas).data
+  const binary = new Uint8Array(width * height)
+  for (let i = 0; i < binary.length; i++) if (alpha[i * 4 + 3]) binary[i] = 255
+  if (!binary.some(Boolean)) throw new Error('局部选区为空，请重新标记。')
+  ctx.clearRect(0, 0, width, height)
+  ctx.drawImage(sourceImage, 0, 0)
+  const input = await prepareFillInputs({ url: canvas.toDataURL('image/png'), width, height }, binary,
+    { provider: 'fal', model: nanoBanana3Model.id }, nearestFalAspectRatio(width, height, nanoBanana3Model.ratios))
+  const resultUrl = await generate(input.imageUrl, input.maskUrl, input.size, hasTransparentPixels(canvas))
+  const patch = await generatedCanvas(resultUrl, width, height, input.frame)
+  const patchCtx = patch.getContext('2d')!
+  patchCtx.globalCompositeOperation = 'destination-in'
+  patchCtx.drawImage(selection, 0, 0, width, height)
+  // Sum complementary premultiplied pixels. Transparent edits can erase source pixels, including at feathered edges.
+  ctx.globalCompositeOperation = 'destination-out'
+  ctx.drawImage(selection, 0, 0, width, height)
+  ctx.globalCompositeOperation = 'lighter'
+  ctx.drawImage(patch, 0, 0)
+  return canvas.toDataURL('image/png')
+}
+
 export async function createFineDocument(sourceUrl: string, elements: FineElement[], width: number, height: number, filledUrl?: string, frame?: FillFrame): Promise<LayerDocument> {
   if (!elements.length) throw new Error('请先提取至少一个元素。')
   const mask = await unionElementMasks(elements, width, height)

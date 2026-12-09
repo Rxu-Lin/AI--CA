@@ -81,6 +81,7 @@
 .fine-layer-name { display: block; margin-top: 12px; }
 .fine-layer-name input { display: block; margin-top: 7px; }
 .fine-layer-wide { width: 100%; margin-top: 10px; font-size: 11px !important; }
+.fine-cutout summary { cursor: pointer; font-size: 12px; font-weight: 600; }
 .fine-layer-elements { display: flex; flex-direction: column; gap: 7px; }
 .fine-layer-elements > div { display: flex; align-items: center; gap: 8px; padding: 5px; border: 1px solid #ffffff16; border-radius: 10px; background: #ffffff04; }
 .fine-layer-elements img { width: 36px; height: 36px; object-fit: contain; border-radius: 5px; background: repeating-conic-gradient(#373737 0% 25%, #292929 0% 50%) 50% / 8px 8px; }

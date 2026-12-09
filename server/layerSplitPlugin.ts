@@ -5,13 +5,14 @@ import path from 'node:path'
 import type { Plugin, ViteDevServer } from 'vite'
 import { FalQueueError, falKey as providerKey, falQueueRequest, falTaskId as requestId } from './falQueue.ts'
 
-import { falImageEndpoint } from '../src/falImageModels.ts'
+import { falImageEndpoint, nanoBanana3Model, nanoDecompositionModel } from '../src/falImageModels.ts'
 import { fillInstruction, usesNativeFillMask, type ApiMartAccess, type FillProvider } from '../src/layerFill.ts'
 import { falSize } from './falImagePlugin.ts'
 
 // fal's queue endpoint is deliberately fixed: the browser never forwards its key to arbitrary URLs.
-const endpoint = 'fal-ai/qwen-image-layered'
+const legacySplitEndpoint = 'fal-ai/qwen-image-layered'
 const samEndpoint = 'fal-ai/sam-3/image'
+const cutoutEndpoint = 'google/nano-banana-3/segment'
 type MartFillConfig = ApiMartAccess & { mode: 'apimart'; model: string; size: string }
 const maxImageBytes = 25 * 1024 * 1024
 const assetSession = '00000000-0000-4000-8000-000000000000'
@@ -66,11 +67,14 @@ export function pngDimensions(buffer: Buffer) {
 export function createLayerSplitService(deps: Dependencies) {
   function modelName(value: unknown): string | undefined {
     if (value === undefined || value === 'qwen') return undefined
+    if (value === cutoutEndpoint || value === nanoDecompositionModel) return value
     if (typeof value !== 'string' || (value !== 'sam3' && !falImageEndpoint(value, true))) throw new LayerSplitError('不支持的分层模型。')
     return value
   }
-  async function queue(operation: string, key: string, body?: unknown, model?: string) {
-    const path = !model ? endpoint : model === 'sam3' ? samEndpoint : falImageEndpoint(model, true)
+  async function queue(operation: string, key: string, body: unknown, model: string | undefined) {
+    const path = model === nanoDecompositionModel || model === cutoutEndpoint ? model
+      : model === 'sam3' ? samEndpoint : model ? falImageEndpoint(model, true)
+      : body === undefined ? legacySplitEndpoint : undefined
     if (!path) throw new LayerSplitError('不支持的分层模型。')
     return falQueueRequest(deps.fetchUpstream, path, key, operation, body)
   }
@@ -104,6 +108,25 @@ export function createLayerSplitService(deps: Dependencies) {
     }, 'sam3')
     return { requestId: requestId(result.request_id), model: 'sam3' }
   }
+  async function cutoutSubmit(body: Json) {
+    const key = providerKey(body.apiKey)
+    const source = await inputPng(body.imageUrl, '原图')
+    const target = typeof body.description === 'string' ? body.description.trim().slice(0, 500) : ''
+    const marked = body.markedImageUrl ? await inputPng(body.markedImageUrl, '标记图') : undefined
+    if (!target && !marked) throw new LayerSplitError('请描述要提取的主体，或在图上标记其位置。')
+    if (marked && (marked.width !== source.width || marked.height !== source.height)) throw new LayerSplitError('标记图与原图的尺寸必须一致。')
+    if (body.placement !== 'original' && body.placement !== 'centered') throw new LayerSplitError('请选择主体的摆放位置。')
+    const ratio = body.aspectRatio ?? 'auto'
+    if (ratio !== 'auto' && !nanoBanana3Model.ratios.some(value => value === ratio)) throw new LayerSplitError('不支持该提取比例。')
+    const model = cutoutEndpoint
+    const result = await queue('', key, {
+      image_url: source.url, placement: body.placement, resolution: '2K', aspect_ratio: ratio,
+      ...(target && { objects: [target] }),
+      ...(marked && { marked_image_url: marked.url, prompt: 'Extract the selected subject as one transparent cutout. Red marks indicate the target. Blue crosses mark excluded objects. Omit all markup.' }),
+    }, model)
+    return { requestId: requestId(result.request_id), model }
+  }
+
   async function fillInputs(body: Json, provider: FillProvider, model: string) {
     if (body.task !== 'background' && body.task !== 'layer') throw new LayerSplitError('补全任务类型无效。')
     const image = await inputPng(body.imageUrl, '编辑图像'), mask = await inputPng(body.maskUrl, '选区')
@@ -116,14 +139,17 @@ export function createLayerSplitService(deps: Dependencies) {
 
   async function editSubmit(body: Json) {
     const key = providerKey(body.apiKey), model = modelName(body.model)
-    if (!model || model === 'sam3') throw new LayerSplitError('请选择 fal 支持的补全模型。')
+    if (!model || !falImageEndpoint(model, true)) throw new LayerSplitError('请选择 fal 支持的补全模型。')
     const input = await fillInputs(body, 'fal', model)
-    const imageSize = input.maskUrl ? { image_size: 'auto' }
-      : falSize(model, String(body.size || 'auto'), deps.imageModels[model].defaultResolution, true)
+    const nano = model === nanoBanana3Model.id
+    const background = body.task === 'background' || (nano && body.background === 'opaque') ? 'opaque' : 'transparent'
+    const imageSize = input.maskUrl && !nano ? { image_size: 'auto' }
+      : falSize(model, String(body.size || 'auto'), nano ? nanoBanana3Model.defaultResolution : deps.imageModels[model].defaultResolution, true)
     const result = await queue('', key, {
       image_urls: input.refs, prompt: input.prompt, ...imageSize,
-      ...(input.maskUrl && { mask_url: input.maskUrl, quality: 'high', background: body.task === 'background' ? 'opaque' : 'transparent' }),
-      output_format: 'png', num_images: 1, enable_safety_checker: true,
+      ...(input.maskUrl && { mask_url: input.maskUrl, background }),
+      ...(!nano && { enable_safety_checker: true, ...(input.maskUrl && { quality: 'high' }) }),
+      output_format: 'png', num_images: 1,
     }, model)
     return { requestId: requestId(result.request_id), model }
   }
@@ -147,17 +173,27 @@ export function createLayerSplitService(deps: Dependencies) {
   }
   async function submit(body: Json) {
     const key = providerKey(body.apiKey)
-    if (!Number.isInteger(body.numLayers) || Number(body.numLayers) < 2 || Number(body.numLayers) > 8) throw new LayerSplitError('请选择 2–8 个图层。')
+    if (body.model !== nanoDecompositionModel) throw new LayerSplitError('请使用 Nano Banana 3 自动分层。')
+    if (!Number.isInteger(body.numLayers) || Number(body.numLayers) < 3 || Number(body.numLayers) > 6) {
+      throw new LayerSplitError('请选择 3–6 个图层。')
+    }
     // The client supplies a normalized PNG. No arbitrary local/remote URLs are fetched at submission.
     if (typeof body.imageUrl !== 'string' || !body.imageUrl.startsWith('data:image/png;base64,')) throw new LayerSplitError('请重新打开原图后再拆分。')
     if (body.imageUrl.length > Math.ceil(maxImageBytes * 4 / 3) + 50) throw new LayerSplitError('原图不能超过 25 MB。', 413)
     const image = await deps.loadImageBuffer(body.imageUrl)
     pngDimensions(image.buffer)
     const caption = typeof body.caption === 'string' ? body.caption.trim().slice(0, 2000) : ''
+    const descriptions = body.layerDescriptions
+    if (descriptions !== undefined && (!Array.isArray(descriptions) || descriptions.length !== body.numLayers ||
+      descriptions.some(name => typeof name !== 'string' || !name.trim() || name.length > 200))) {
+      throw new LayerSplitError('请按背景到前景的顺序填写 3–6 个图层描述，每层最多 200 字。')
+    }
+    const ratio = body.aspectRatio ?? 'auto'
+    if (ratio !== 'auto' && (typeof ratio !== 'string' || !nanoBanana3Model.ratios.some(value => value === ratio))) throw new LayerSplitError('不支持该分层比例。')
     const result = await queue('', key, {
-      image_url: body.imageUrl, num_layers: body.numLayers, output_format: 'png',
-      enable_safety_checker: true, ...(caption ? { prompt: caption } : {}),
-    })
+      image_url: body.imageUrl, num_layers: body.numLayers, resolution: '2K', aspect_ratio: ratio,
+      ...(caption && { prompt: caption }), ...(descriptions && { layers: descriptions }),
+    }, nanoDecompositionModel)
     return { requestId: requestId(result.request_id) }
   }
   async function status(body: Json) {
@@ -170,8 +206,10 @@ export function createLayerSplitService(deps: Dependencies) {
     const model = modelName(body.model)
     const data = await queue(`/requests/${taskId}`, providerKey(body.apiKey), undefined, model)
     if (Array.isArray(data.has_nsfw_concepts) && data.has_nsfw_concepts.some(Boolean)) throw new LayerSplitError('分层结果未通过内容检查，请更换图片。', 422)
-    const outputs = model === 'sam3' ? data.masks : data.images
-    if (!Array.isArray(outputs) || outputs.length < (model ? 1 : 2) || outputs.length > (model ? 1 : 16)) throw new LayerSplitError(model === 'sam3' ? '没有识别到该元素，请调整描述或标记。' : model ? '补全接口没有返回有效图片。' : '分层接口没有返回至少两个有效图层。', 502)
+    const isDecomposition = model === nanoDecompositionModel
+    const outputs = isDecomposition ? data.layers : model === 'sam3' ? data.masks : data.images
+    if (isDecomposition && (!Array.isArray(outputs) || outputs.length < 3 || outputs.length > 6)) throw new LayerSplitError('Nano Banana 3 未返回有效的 3–6 个 PNG 图层。', 502)
+    if (!Array.isArray(outputs) || (!isDecomposition && (outputs.length < (model ? 1 : 2) || outputs.length > (model ? 1 : 16)))) throw new LayerSplitError(model === 'sam3' ? '没有识别到该元素，请调整描述或标记。' : model ? '补全接口没有返回有效图片。' : '分层接口没有返回至少两个有效图层。', 502)
     const images: Array<{ imageUrl: string; width: number; height: number }> = []
     const directory = deps.cacheDir || path.resolve(process.cwd(), '.project-cache', assetSession, 'images')
     await mkdir(directory, { recursive: true })
@@ -193,7 +231,7 @@ export function createLayerSplitService(deps: Dependencies) {
     }
     return { images }
   }
-  return { submit, status, result, segmentSubmit, editSubmit, martSubmit, martStatus }
+  return { submit, status, result, segmentSubmit, cutoutSubmit, editSubmit, martSubmit, martStatus }
 }
 
 export function layerSplitPlugin(deps: Dependencies): Plugin {
@@ -205,7 +243,7 @@ export function layerSplitPlugin(deps: Dependencies): Plugin {
         res.setHeader('Cache-Control', 'no-store')
         deps.sendJson(res, 200, { configured: Boolean(process.env.FAL_KEY?.trim()) }); return
       }
-      const operations = { '/submit': 'submit', '/status': 'status', '/result': 'result', '/segment-submit': 'segmentSubmit', '/edit-submit': 'editSubmit', '/apimart/submit': 'martSubmit', '/apimart/status': 'martStatus' } as const
+      const operations = { '/submit': 'submit', '/status': 'status', '/result': 'result', '/segment-submit': 'segmentSubmit', '/cutout-submit': 'cutoutSubmit', '/edit-submit': 'editSubmit', '/apimart/submit': 'martSubmit', '/apimart/status': 'martStatus' } as const
       if (!Object.hasOwn(operations, route)) { next(); return }
       res.setHeader('Cache-Control', 'no-store')
       if (req.method !== 'POST') { deps.sendJson(res, 405, { error: '仅支持 POST 请求。' }); return }

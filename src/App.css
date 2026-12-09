@@ -1321,6 +1321,25 @@
   background: #0d0d0d;
 }
 
+.generation-transparency-setting {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  color: #dedede;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.generation-transparency-setting input {
+  margin: 0;
+  accent-color: #e5e5e5;
+}
+
+.node-image.node-image-alpha {
+  background: repeating-conic-gradient(#272727 0 25%, #353535 0 50%) 0 0 / 16px 16px;
+}
+
 .node-image {
   display: block;
   object-fit: cover;

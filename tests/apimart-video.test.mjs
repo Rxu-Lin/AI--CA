@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
+import { apiMartVideoModels, happyWanAspectRatio, happyWanAspectRatios, videoCanvasSize } from '../src/apiMartVideoModels.ts'
 
 const plain = value => JSON.parse(JSON.stringify(value))
 function contextFrom(file, names, dependencies = {}) {
@@ -27,7 +28,8 @@ function harness(responses = [submitted, completed], byteSizes = {}) {
   const calls = [], waits = [], uploads = [], downloads = []
   let sequence = 0
   const context = contextFrom('../vite.config.ts', [
-    'UpstreamHttpError', 'apiMartVideoModelConfigs', 'requestApiMartVideo', 'prepareMuseVideoReferenceImages',
+    'UpstreamHttpError', 'requestApiMartVideo', 'prepareMuseVideoReferenceImages', 'prepareVideoReferences',
+    'proxyVideoGeneration', 'referenceImageUrlsFromBody',
     'apiMartVideoEndpoint', 'apiMartSiblingEndpoint', 'aspectRatioFromSize', 'apiMartTaskEndpoint',
     'apiMartTaskId', 'apiMartTaskData', 'apiMartTaskStatus', 'apiMartTaskError', 'apiMartVideoUrl',
     'postJson', 'getJson', 'parseJsonLikeResponse', 'httpFailureMessage', 'knownErrorText', 'stringValue', 'compactJson',
@@ -36,7 +38,7 @@ function harness(responses = [submitted, completed], byteSizes = {}) {
     'uploadApiMartReferenceVideo', 'apiMartUploadVideoEndpoint', 'validateReferenceVideo',
     'supportedReferenceVideoMediaTypes', 'shouldInlineReferenceImage', 'isJsonRecord',
   ], {
-    FormData, Blob,
+    FormData, Blob, apiMartVideoModels, happyWanAspectRatio, happyWanAspectRatios,
     randomUUID: () => `operation-${++sequence}`,
     setTimeout: (callback, delay) => { waits.push(delay); callback() },
     fetchUpstream: async (endpoint, options) => {
@@ -197,11 +199,85 @@ test('Seedance and MiniMax retain their original upload and request protocols', 
 })
 
 const ui = contextFrom('../src/App.tsx', [
-  'apiMartVideoModels', 'findApiMartVideoModel', 'imageInputHandlePrefix', 'videoInputHandlePrefix',
+  'findApiMartVideoModel', 'imageInputHandlePrefix', 'videoInputHandlePrefix',
   'imageInputHandleIndex', 'isImageInputHandle', 'videoInputHandleIndex', 'isVideoInputHandle',
   'referenceInputSlots', 'videoInputLimitError', 'limitVideoInputEdges', 'normalizeImageInputEdges',
-])
+], { apiMartVideoModels })
 const muse = ui.findApiMartVideoModel('muse-video-ext')
+
+test('HappyWan Prime submits a text task with native fields and waits for the final output', async () => {
+  const preview = { data: { status: 'processing', result: { videos: [{ url: 'https://example.com/preview.mp4' }] } } }
+  const h = harness([submitted, preview, completed])
+  const output = await h.run({ videoModel: 'happywan-prime', size: 'auto' })
+  assert.deepEqual(h.calls[0].payload, {
+    model: 'happywan-prime', prompt: '镜头缓慢推进', duration: 5, resolution: '1080P', aspect_ratio: 'adaptive', audio: true,
+  })
+  assert.equal(h.calls[0].endpoint, 'https://api.apimart.ai/v1/videos/generations')
+  assert.deepEqual(h.calls.map(call => call.method), ['POST', 'GET', 'GET'])
+  assert.equal(output.data[0].url, 'https://example.com/result.mp4')
+})
+
+test('HappyWan Prime treats image-only and mixed input as ordered references and accepts media without text', async () => {
+  const images = ['/a.png', '/b.png', '/c.png']
+  const modelConfig = { ...config, videoModel: 'happywan-prime', size: '2016x864', videoResolution: '480p', videoDuration: 45 }
+  const imageOnly = harness([completed])
+  await imageOnly.context.proxyVideoGeneration({ config: modelConfig, referenceImageUrls: images })
+  assert.deepEqual(imageOnly.uploads.map(args => [args[2], args[4]]), images.map(url => [url, false]))
+  assert.deepEqual(imageOnly.calls[0].payload, {
+    model: 'happywan-prime', duration: 45, resolution: '480P', aspect_ratio: '21:9', audio: true,
+    omni_reference_task_type: 'reference', generation_type: 'reference', image_urls: Array(3).fill('https://example.com/upload.png'),
+  })
+  const videoUrl = 'https://cdn.example/reference.mp4'
+  const mixed = harness([{ url: videoUrl }, completed])
+  await mixed.run({ ...modelConfig, videoResolution: '720p', videoDuration: 2 }, images, ['data:video/mp4;base64,Y2xpcA=='], '让图3跟随视频1运动')
+  const [upload, generate] = mixed.calls
+  assert.equal(upload.endpoint, 'https://api.apimart.ai/v1/uploads/videos')
+  assert.equal(generate.payload.prompt, '让图3跟随视频1运动')
+  assert.deepEqual(generate.payload.video_urls, [videoUrl])
+  assert.equal(generate.payload.image_urls.length, 3)
+  assert.equal(generate.payload.omni_reference_task_type, 'reference')
+  assert.equal(generate.payload.generation_type, 'reference')
+  assert.equal(generate.payload.resolution, '720P')
+  assert.equal(generate.payload.duration, 2)
+})
+
+test('HappyWan Prime canvas ports and API agree at the 50-image and 10-video boundaries', async () => {
+  const model = ui.findApiMartVideoModel('happywan-prime')
+  assert.equal(model.label, 'HappyWan Prime')
+  assert.deepEqual([model.minDuration, model.maxDuration, model.defaultDuration], [2, 45, 5])
+  for (const [prefix, max] of [['image-', 50], ['video-', 10]]) {
+    const limit = prefix === 'image-' ? model.maxReferenceImages : model.maxReferenceVideos
+    const indexes = new Set(Array.from({ length: max }, (_, i) => i + 1))
+    assert.equal(ui.referenceInputSlots(indexes, prefix, limit).length, max)
+    assert.equal(ui.videoInputLimitError('node', prefix + max, [], model), null)
+    assert.match(ui.videoInputLimitError('node', prefix + (max + 1), [], model), new RegExp(String(max)))
+  }
+  const refs = count => Array.from({ length: count }, (_, i) => 'https://cdn.example/' + i)
+  const h = harness([completed])
+  await h.run({ videoModel: model.id }, refs(50), refs(10))
+  assert.deepEqual(h.uploads.map(args => args[2]), refs(50))
+  assert.deepEqual(h.calls[0].payload.video_urls, refs(10))
+  for (const [size, images, videos, prompt, message] of [
+    ['auto', [], [], '', /提示词或至少一个参考素材/],
+    ['1536x1024', [], [], 'test', /暂不支持/],
+    ['1024x1536', [], [], 'test', /暂不支持/],
+    ['auto', refs(51), [], 'test', /50 张/],
+    ['auto', [], refs(11), 'test', /10 个/],
+    ['auto', [], ['asset://private'], 'test', /公网视频网址/],
+  ]) {
+    const invalid = harness()
+    await assert.rejects(invalid.run({ videoModel: model.id, size }, images, videos, prompt), message)
+    assert.equal(invalid.calls.length + invalid.uploads.length, 0)
+  }
+  const privateUpload = harness([{ data: { url: 'asset://not-public' } }])
+  await assert.rejects(privateUpload.run({ videoModel: model.id }, [], ['data:video/mp4;base64,Y2xpcA==']), /公网 HTTP/)
+  assert.equal(privateUpload.calls.length, 1)
+  assert.equal(videoCanvasSize(model.id, '1536x1024'), 'auto')
+  assert.equal(videoCanvasSize(model.id, '21:9'), '2016x864')
+  assert.equal(videoCanvasSize('seedance-2.5', '2016x864'), '1536x864')
+  assert.equal(videoCanvasSize('muse-video-ext', 'auto'), 'auto')
+})
+
 test('Muse node grows to Image 9 but never Image 10, and exposes no video input', () => {
   for (let count = 0; count <= 9; count++) {
     const indexes = new Set(Array.from({ length: count }, (_, i) => i + 1))
@@ -214,11 +290,7 @@ test('Muse node grows to Image 9 but never Image 10, and exposes no video input'
   assert.match(ui.videoInputLimitError('muse', 'image-10', edges, muse), /9.*参考图/)
   assert.match(ui.videoInputLimitError('muse', 'video-1', [], muse), /0.*参考视频/)
   assert.equal(ui.videoInputLimitError('muse', 'image-9', edges.slice(0, 8), muse), null)
-  const backend = harness().context
-  const serverModel = plain(vm.runInContext("apiMartVideoModelConfigs['muse-video-ext']", backend))
-  const { id, ...frontendModel } = plain(muse)
-  assert.equal(id, 'muse-video-ext')
-  assert.deepEqual(frontendModel, serverModel)
+  assert.equal(muse.id, 'muse-video-ext')
 })
 
 test('switching to Muse keeps first nine images, preserves source nodes and removes unsupported video links', () => {

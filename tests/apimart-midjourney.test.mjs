@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
-import { falImageEndpoint, falImageReferenceLimit } from '../src/falImageModels.ts'
+import { falImageEndpoint, falImageReferenceLimit, nanoBanana3Model } from '../src/falImageModels.ts'
+import { apiMartVideoModels } from '../src/apiMartVideoModels.ts'
 
 const serverSource = readFileSync(new URL('../vite.config.ts', import.meta.url), 'utf8')
 const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
@@ -32,6 +33,7 @@ const serverNames = [
   'extensionFromMediaType', 'dataUrlFromImage', 'supportedReferenceMediaTypes', 'maxReferenceImageBytes', 'maxTotalReferenceImageBytes',
 ]
 const serverCode = compile(declarations(serverSource, serverNames))
+const modelDisplayCode = compile(declarations(appSource, ['apiMartModels', 'findCanvasImageModel', 'apiModelDisplayName'], ts.ScriptKind.TSX))
 const config = {
   mode: 'apimart', endpoint: 'https://api.apimart.ai/v1/images/generations', apiKey: ' test-key ',
   model: 'midjourney-v8.2', imageSize: '1K', size: '864x1536',
@@ -76,9 +78,9 @@ function harness(responses = [submitted, success]) {
 }
 
 test('Midjourney v8.2 is selectable and frontend/server capabilities match', () => {
-  const context = vm.createContext({})
-  vm.runInContext(compile(declarations(appSource, ['apiMartModels', 'findApiMartModel', 'apiMartVideoModels', 'apiModelDisplayName'], ts.ScriptKind.TSX)), context)
-  const option = plain(context.findApiMartModel('midjourney-v8.2'))
+  const context = vm.createContext({ apiMartVideoModels })
+  vm.runInContext(modelDisplayCode, context)
+  const option = plain(context.findCanvasImageModel('midjourney-v8.2'))
   assert.equal(option.id, 'midjourney-v8.2')
   assert.equal(context.apiModelDisplayName(option.id), 'Midjourney v8.2')
   const server = harness().context
@@ -220,10 +222,10 @@ test('retired image providers and their stored keys are removed without changing
     setItem: (key, value) => values.set(key, value),
     removeItem: key => values.delete(key),
   }
-  const context = vm.createContext({ window: { localStorage: storage }, falImageEndpoint, falImageReferenceLimit })
+  const context = vm.createContext({ window: { localStorage: storage }, falImageEndpoint, falImageReferenceLimit, nanoBanana3Model, apiMartVideoModels })
   vm.runInContext(compile(declarations(appSource, [
     'API_STORAGE_KEY', 'API_PROFILE_STORAGE_KEY_PREFIX', 'removedApiModes', 'apiModeOptions',
-    'defaultApiConfig', 'apiMartApiConfig', 'apiMartModels', 'apiMartVideoModels', 'falImageModels',
+    'defaultApiConfig', 'apiMartApiConfig', 'apiMartModels', 'falImageModels',
     'apiModePreset', 'apiProfileStorageKey', 'isApiMode', 'normalizeApiConfig', 'findApiMartVideoModel',
     'readApiStorage', 'readStoredApiProfile', 'readStoredApiConfig',
   ], ts.ScriptKind.TSX)), context)
@@ -267,9 +269,9 @@ test('retired generation modes cannot submit an image request', async () => {
 })
 
 test('Seedream 5.5 is selectable with matching image capabilities', () => {
-  const context = vm.createContext({})
-  vm.runInContext(compile(declarations(appSource, ['apiMartModels', 'findApiMartModel', 'apiMartVideoModels', 'apiModelDisplayName'], ts.ScriptKind.TSX)), context)
-  const option = plain(context.findApiMartModel('seedream-5-5'))
+  const context = vm.createContext({ apiMartVideoModels })
+  vm.runInContext(modelDisplayCode, context)
+  const option = plain(context.findCanvasImageModel('seedream-5-5'))
   assert.equal(option.id, 'seedream-5-5')
   assert.equal(context.apiModelDisplayName(option.id), 'Seedream 5.5')
   const capabilities = plain(vm.runInContext("apiMartModelConfigs['seedream-5-5']", harness().context))
@@ -317,9 +319,9 @@ test('Seedream 5.5 reports rate limits and native task failure without retrying 
 
 for (const model of gpt26Variants) {
   test(`${model} is selectable with matching frontend/server limits`, () => {
-    const context = vm.createContext({})
-    vm.runInContext(compile(declarations(appSource, ['apiMartModels', 'findApiMartModel', 'apiMartVideoModels', 'apiModelDisplayName'], ts.ScriptKind.TSX)), context)
-    const option = plain(context.findApiMartModel(model))
+    const context = vm.createContext({ apiMartVideoModels })
+    vm.runInContext(modelDisplayCode, context)
+    const option = plain(context.findCanvasImageModel(model))
     assert.equal(option.id, model)
     assert.equal(context.apiModelDisplayName(option.id), model.endsWith('sunburst') ? 'GPT Image 2.6 Sunburst' : 'GPT Image 2.6 Flare')
     const capabilities = plain(vm.runInContext(`apiMartModelConfigs['${model}']`, harness().context))
@@ -366,10 +368,10 @@ for (const model of gpt26Variants) {
 }
 
 test('legacy GPT Image 2.6 uses Flare without a third menu entry or mutating the saved request', async () => {
-  const context = vm.createContext({})
-  vm.runInContext(compile(declarations(appSource, ['apiMartModels', 'findApiMartModel', 'apiMartVideoModels', 'apiModelDisplayName'], ts.ScriptKind.TSX)), context)
+  const context = vm.createContext({ apiMartVideoModels })
+  vm.runInContext(modelDisplayCode, context)
   assert.deepEqual(plain(vm.runInContext("apiMartModels.filter(option => option.id.startsWith('gpt-image-2.6')).map(option => option.id)", context)), gpt26Variants)
-  assert.equal(context.findApiMartModel('gpt-image-2.6').id, 'gpt-image-2.6-flare')
+  assert.equal(context.findCanvasImageModel('gpt-image-2.6').id, 'gpt-image-2.6-flare')
   assert.equal(context.apiModelDisplayName('gpt-image-2.6'), 'GPT Image 2.6 Flare')
   const h = harness([{ data: [{ url: 'https://cdn.example/gpt26.png' }] }])
   const saved = Object.freeze({ ...config, model: 'gpt-image-2.6', imageSize: '4K' })
