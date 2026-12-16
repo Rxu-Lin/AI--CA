@@ -19,6 +19,8 @@
     "@gltf-transform/extensions": "^4.5.0",
     "@gltf-transform/functions": "^4.5.0",
     "@gsap/react": "^2.1.2",
+    "@seankit/ffmpeg": "9.0.2",
+    "@seankit/ffprobe": "9.0.2",
     "@xyflow/react": "^12.11.1",
     "ag-psd": "^34.1.0",
     "archiver": "^8.0.0",

@@ -1,9 +1,10 @@
 import test from 'node:test'
+import { openAIModelIds, openAIReferenceLimit, openAIResolutions } from '../src/openAIImages.ts'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
-import { falImageEndpoint, falImageReferenceLimit, nanoBanana3Model } from '../src/falImageModels.ts'
+import { apiMartNanoBanana3Model, falImageEndpoint, falImageReferenceLimit, imageModelForProvider, nanoBanana3Model, supportsTransparentPng } from '../src/falImageModels.ts'
 import { apiMartVideoModels } from '../src/apiMartVideoModels.ts'
 
 const serverSource = readFileSync(new URL('../vite.config.ts', import.meta.url), 'utf8')
@@ -27,7 +28,8 @@ function declarations(source, names, kind = ts.ScriptKind.TS) {
 const serverNames = [
   'UpstreamHttpError', 'apiMartModelConfigs', 'stringValue', 'knownErrorText', 'httpFailureMessage', 'compactJson',
   'parseJsonLikeResponse', 'postJson', 'getJson', 'aspectRatioFromSize', 'apiMartSiblingEndpoint', 'apiMartTaskEndpoint',
-  'apiMartTaskData', 'apiMartTaskId', 'apiMartImageUrl', 'apiMartMidjourneyImageUrl', 'apiMartMidjourneySize',
+  'apiMartTaskData', 'apiMartTaskId', 'apiMartImageFileUrl', 'apiMartImageUrl', 'apiMartMidjourneyImageUrl', 'apiMartMidjourneySize',
+  'proxyImageGeneration', 'referenceImageUrlsFromBody',
   'apiMartTaskStatus', 'apiMartTaskError', 'apiMartResolution', 'readApiMartImageTask', 'requestApiMartImage',
   'prepareReferenceImages', 'shouldInlineReferenceImage', 'validateReferenceImage', 'parseDataUrl',
   'extensionFromMediaType', 'dataUrlFromImage', 'supportedReferenceMediaTypes', 'maxReferenceImageBytes', 'maxTotalReferenceImageBytes',
@@ -61,7 +63,7 @@ const success = {
 function harness(responses = [submitted, success]) {
   const calls = [], waits = [], localImages = [], uploads = []
   const context = vm.createContext({
-    URL, Buffer, Error,
+    URL, Buffer, Error, apiMartNanoBanana3Model, supportsTransparentPng,
     setTimeout: (callback, delay) => { waits.push(delay); callback() },
     fetchUpstream: async (endpoint, options) => {
       calls.push({ endpoint, method: options.method, headers: plain(options.headers), payload: options.body ? JSON.parse(options.body) : undefined })
@@ -77,9 +79,60 @@ function harness(responses = [submitted, success]) {
   return { context, calls, waits, localImages, uploads, run: (overrides = {}, refs = [], prompt = '产品海报') => context.requestApiMartImage({ ...config, ...overrides }, prompt, refs) }
 }
 
-test('Midjourney v8.2 is selectable and frontend/server capabilities match', () => {
-  const context = vm.createContext({ apiMartVideoModels })
+function modelDisplayContext() {
+  const context = vm.createContext({ apiMartVideoModels, apiMartNanoBanana3Model })
   vm.runInContext(modelDisplayCode, context)
+  return context
+}
+
+test('API Mart Nano Banana 3 uses the PNG background switch for text and reference generation only when requested', async () => {
+  const model = 'gemini-nano-banana-3'
+  const ui = modelDisplayContext()
+  assert.equal(ui.findCanvasImageModel(model).id, model)
+  assert.equal(ui.apiModelDisplayName(model), 'Nano Banana 3')
+  assert.equal(vm.runInContext("apiMartModels[apiMartModels.findIndex(m => m.id === 'gemini-nano-banana-2.1') + 1].id", ui), model)
+  const done = { data: { status: 'completed', result: { images: [{ url: ['https://cdn.example/alpha.png'] }] } } }
+  const input = { ...config, model, imageSize: '8K' }
+  const refs = Array.from({ length: 14 }, (_, i) => `https://cdn.example/${i}.png`)
+  for (const references of [[], refs]) {
+    const h = harness([submitted, done])
+    const output = await h.context.proxyImageGeneration({ config: input, prompt: '透明商品', referenceImageUrls: references, background: 'transparent' })
+    assert.equal(output.data[0].url, done.data.result.images[0].url[0])
+    assert.deepEqual(h.calls[0].payload, {
+      model, prompt: '透明商品', size: '9:16', resolution: '8K', n: 1, background: 'transparent', output_format: 'png',
+      ...(references.length && { image_urls: references }),
+    })
+  }
+  const regular = harness([submitted, done])
+  await regular.run({ model, imageSize: '2K' })
+  assert.deepEqual(regular.calls[0].payload, { model, prompt: '产品海报', size: '9:16', resolution: '2K', n: 1 })
+  const invalid = harness([])
+  await assert.rejects(invalid.run(input, [...refs, refs[0]]), /14 张/)
+  await assert.rejects(invalid.context.proxyImageGeneration({ config, prompt: 'test', background: 'transparent' }), /透明背景/)
+  assert.equal(invalid.calls.length, 0)
+})
+
+test('API Mart decomposition sends a dedicated PNG task and waits for all ordered result images', async () => {
+  const layers = Array.from({ length: 7 }, (_, i) => ({ url: [`https://cdn.example/layer-${i}.png`] }))
+  const task = (status, images) => ({ data: { status, result: { images } } })
+  const h = harness([submitted, task('processing', layers.slice(0, 1)), task('completed', layers),
+    task('completed', [layers[0], {}]), { data: { status: 'failed', error: { message: 'render failed' } } }])
+  const input = { ...config, model: 'gemini-nano-banana-3', size: '5:4' }
+  const refs = ['https://cdn.example/ref.png']
+  const receipt = await h.context.requestApiMartImage(input, '拆分海报', refs, { layerDecomposition: true, submitOnly: true })
+  assert.deepEqual(h.calls[0].payload, { model: input.model, size: '5:4', resolution: '2K', prompt: '拆分海报',
+    image_urls: refs, layer_decomposition: true, output_format: 'png', n: 1 })
+  const poll = () => h.context.readApiMartImageTask(input, receipt.requestId, true)
+  assert.equal((await poll()).status, 'pending')
+  assert.deepEqual(plain((await poll()).layerUrls), layers.map(item => item.url[0]))
+  assert.equal((await poll()).status, 'failed')
+  assert.match((await poll()).error, /render failed/)
+  assert.equal(h.calls.filter(call => call.method === 'POST').length, 1)
+  assert.ok(h.calls.every(call => call.headers.Authorization === 'Bearer test-key'))
+})
+
+test('Midjourney v8.2 is selectable and frontend/server capabilities match', () => {
+  const context = modelDisplayContext()
   const option = plain(context.findCanvasImageModel('midjourney-v8.2'))
   assert.equal(option.id, 'midjourney-v8.2')
   assert.equal(context.apiModelDisplayName(option.id), 'Midjourney v8.2')
@@ -222,10 +275,10 @@ test('retired image providers and their stored keys are removed without changing
     setItem: (key, value) => values.set(key, value),
     removeItem: key => values.delete(key),
   }
-  const context = vm.createContext({ window: { localStorage: storage }, falImageEndpoint, falImageReferenceLimit, nanoBanana3Model, apiMartVideoModels })
+  const context = vm.createContext({ window: { localStorage: storage }, openAIModelIds, openAIReferenceLimit, openAIResolutions, falImageEndpoint, falImageReferenceLimit, nanoBanana3Model, apiMartNanoBanana3Model, imageModelForProvider, apiMartVideoModels })
   vm.runInContext(compile(declarations(appSource, [
     'API_STORAGE_KEY', 'API_PROFILE_STORAGE_KEY_PREFIX', 'removedApiModes', 'apiModeOptions',
-    'defaultApiConfig', 'apiMartApiConfig', 'apiMartModels', 'falImageModels',
+    'defaultApiConfig', 'apiMartApiConfig', 'apiMartModels', 'falImageModels', 'openAIModels', 'providerImageModels', 'apiModelDisplayName', 'findCanvasImageModel',
     'apiModePreset', 'apiProfileStorageKey', 'isApiMode', 'normalizeApiConfig', 'findApiMartVideoModel',
     'readApiStorage', 'readStoredApiProfile', 'readStoredApiConfig',
   ], ts.ScriptKind.TSX)), context)
@@ -250,8 +303,17 @@ test('retired image providers and their stored keys are removed without changing
     assert.deepEqual(plain(context.readStoredApiConfig()), migrated)
     assert.equal(storage.getItem(active), JSON.stringify(context.readStoredApiConfig()))
   }
-  assert.deepEqual(plain(vm.runInContext('apiModeOptions.map(({ value }) => value)', context)), ['apimart', 'fal', 'mock'])
-  for (const mode of ['apimart', 'fal']) {
+  assert.deepEqual(plain(vm.runInContext('apiModeOptions.map(({ value }) => value)', context)), ['apimart', 'openai', 'fal', 'mock'])
+  storage.setItem(profiles + 'openai', JSON.stringify({ ...mart, mode: 'openai' }))
+  context.readStoredApiConfig()
+  const official = context.readStoredApiProfile('openai')
+  assert.equal(official.model, 'gpt-image-2.6-flare')
+  assert.equal(official.apiKey, '')
+  assert.equal(official.endpoint, '')
+  assert.doesNotMatch(storage.getItem(profiles + 'openai'), /retained-fixture|example.invalid/)
+  assert.equal(context.readStoredApiProfile('apimart').apiKey, mart.apiKey)
+  assert.deepEqual(plain(context.providerImageModels('openai').map(m => m.id)), openAIModelIds)
+  for (const mode of ['apimart', 'fal', 'openai']) {
     for (const version of ['2.5', '2.6']) for (const variant of ['flare', 'sunburst']) {
       const model = 'gpt-image-' + version + '-' + variant
       assert.equal(context.normalizeApiConfig(mode, { model }).model, model)
@@ -269,8 +331,7 @@ test('retired generation modes cannot submit an image request', async () => {
 })
 
 test('Seedream 5.5 is selectable with matching image capabilities', () => {
-  const context = vm.createContext({ apiMartVideoModels })
-  vm.runInContext(modelDisplayCode, context)
+  const context = modelDisplayContext()
   const option = plain(context.findCanvasImageModel('seedream-5-5'))
   assert.equal(option.id, 'seedream-5-5')
   assert.equal(context.apiModelDisplayName(option.id), 'Seedream 5.5')
@@ -319,8 +380,7 @@ test('Seedream 5.5 reports rate limits and native task failure without retrying 
 
 for (const model of gpt26Variants) {
   test(`${model} is selectable with matching frontend/server limits`, () => {
-    const context = vm.createContext({ apiMartVideoModels })
-    vm.runInContext(modelDisplayCode, context)
+    const context = modelDisplayContext()
     const option = plain(context.findCanvasImageModel(model))
     assert.equal(option.id, model)
     assert.equal(context.apiModelDisplayName(option.id), model.endsWith('sunburst') ? 'GPT Image 2.6 Sunburst' : 'GPT Image 2.6 Flare')
@@ -340,6 +400,20 @@ for (const model of gpt26Variants) {
       assert.equal(h.uploads.length, 0)
     })
   }
+
+  test(`${model} passes native transparent PNG settings for API Mart text, reference and layer requests`, async () => {
+    const src = 'https://cdn.example/ref.png', mask = 'https://cdn.example/mask.png'
+    for (const [refs, maskUrl] of [[[], undefined], [[src], undefined], [[src], mask]]) {
+      const h = harness([{ data: [{ url: 'https://cdn.example/gpt26.png' }] }])
+      await h.context.proxyImageGeneration({ config: { ...config, model, imageSize: '2K' },
+        prompt: '贴纸', referenceImageUrls: refs, maskUrl, background: 'transparent' })
+      assert.deepEqual(h.calls[0].payload, {
+        model, prompt: '贴纸', size: '9:16', resolution: '2k', quality: 'auto', n: 1,
+        background: 'transparent', output_format: 'png',
+        ...(refs.length && { image_urls: ['https://cdn.example/upload.png'] }), ...(maskUrl && { mask_url: maskUrl }),
+      })
+    }
+  })
 
   test(`${model} prepares up to 16 public references in input order and rejects 17 before uploading`, async () => {
     const refs = Array.from({ length: 16 }, (_, index) => `/api/assets/ref-${index}.png`)
@@ -368,8 +442,7 @@ for (const model of gpt26Variants) {
 }
 
 test('legacy GPT Image 2.6 uses Flare without a third menu entry or mutating the saved request', async () => {
-  const context = vm.createContext({ apiMartVideoModels })
-  vm.runInContext(modelDisplayCode, context)
+  const context = modelDisplayContext()
   assert.deepEqual(plain(vm.runInContext("apiMartModels.filter(option => option.id.startsWith('gpt-image-2.6')).map(option => option.id)", context)), gpt26Variants)
   assert.equal(context.findCanvasImageModel('gpt-image-2.6').id, 'gpt-image-2.6-flare')
   assert.equal(context.apiModelDisplayName('gpt-image-2.6'), 'GPT Image 2.6 Flare')

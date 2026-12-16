@@ -9,10 +9,13 @@ import ts from 'typescript'
 import { createCanvas, Image, ImageData } from '@napi-rs/canvas'
 import { initializeCanvas, writePsd, readPsd } from 'ag-psd'
 import { createLayerSplitService, pngDimensions } from '../server/layerSplitPlugin.ts'
-import { createLayerDocument, renderLayerDocument, buildLayerPsd, moveRasterLayer, validateLayerDocument, loadLayerImage } from '../src/layerDocument.ts'
+import { createLayerDocument, renderLayerDocument, buildLayerPsd, moveRasterLayer, validateLayerDocument, loadLayerImage, rasterizeLayer } from '../src/layerDocument.ts'
+import { contentFrame, hitLayer, identityTransform, layerFrame, moveLayerContent, readLayerAlpha, resizeLayerContent, withLayerLocks } from '../src/layerLayout.ts'
+import { layerHorizon, layerStackCamera, unprojectLayerPoint } from '../src/layerPerspective.ts'
 
-import { nanoBanana3Model, nanoDecompositionModel } from '../src/falImageModels.ts'
-import { prepareNanoLayerInput, collectLayerSplit } from '../src/layerSplitClient.ts'
+import { apiMartNanoBanana3Model, nanoBanana3Model, nanoDecompositionModel } from '../src/falImageModels.ts'
+import { prepareNanoLayerInput, collectLayerSplit, submitNanoLayerSplit } from '../src/layerSplitClient.ts'
+import { readFalApiKey, saveFalApiKey } from '../src/falConfig.ts'
 
 initializeCanvas(createCanvas, (width, height) => new ImageData(width, height))
 const plain = value => JSON.parse(JSON.stringify(value))
@@ -30,11 +33,12 @@ const images = [image(30, 18), image(30, 18, '#ff000080', true)]
 function sampleDoc() {
   return createLayerDocument(job, images.map(canvas => ({ imageUrl: canvas.toDataURL('image/png'), width: canvas.width, height: canvas.height })))
 }
-async function serviceHarness(responses) {
+async function serviceHarness(responses, dependencies = {}) {
   const calls = []
   const cacheDir = await mkdtemp(path.join(tmpdir(), 'canvas-layer-api-'))
   const service = createLayerSplitService({
     cacheDir,
+    ...dependencies,
     loadImageBuffer: async url => ({ buffer: Buffer.from(url.split(',')[1], 'base64'), mediaType: 'image/png' }),
     fetchUpstream: async (url, init) => {
       calls.push({ url, ...init, body: init.body ? JSON.parse(init.body) : undefined })
@@ -117,6 +121,92 @@ test('resumed Nano Banana decomposition restores source framing, Z order, names 
   }
 })
 
+test('switching automatic split to fal never forwards the stored API Mart profile', async t => {
+  const previous = readFalApiKey()
+  t.after(() => saveFalApiKey(previous))
+  saveFalApiKey('fal-test')
+  const source = image(32, 18).toDataURL('image/png')
+  const access = { apiKey: 'mart-test', endpoint: 'https://api.apimart.ai/v1/images/generations' }
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, '/api/layers/submit')
+    assert.deepEqual(JSON.parse(init.body), {
+      model: nanoDecompositionModel, apiKey: 'fal-test', imageUrl: source, aspectRatio: '16:9', numLayers: 4, caption: '',
+    })
+    return Response.json({ requestId: job.requestId })
+  })
+  const receipt = await submitNanoLayerSplit({ provider: 'fal', imageUrl: source, width: 32, height: 18, numLayers: 4, caption: '' }, access)
+  assert.equal(receipt.model, nanoDecompositionModel)
+  assert.doesNotMatch(JSON.stringify(receipt), /apiKey|fal-test|mart-test|endpoint|base64/)
+})
+
+test('API Mart auto split builds a prompt, resumes with the current key and keeps every returned PNG in order', async t => {
+  globalThis.document = { createElement: () => createCanvas(1, 1) }
+  globalThis.Image = Image
+  const model = apiMartNanoBanana3Model.id
+  const access = { apiKey: 'mart-test', endpoint: 'https://api.apimart.ai/v1/images/generations' }
+  const submissions = [], reads = []
+  const outputs = [image(32, 18), image(32, 18, '#ff000080', true)]
+  const h = await serviceHarness(outputs.map(canvas => new Response(canvas.toBuffer('image/png'))), {
+    imageModels: { [model]: apiMartNanoBanana3Model },
+    submitMart: async (config, prompt, refs) => {
+      submissions.push({ config, prompt, refs })
+      return { requestId: 'task_split_123' }
+    },
+    readMart: async (config, id) => {
+      reads.push({ config, id })
+      if (reads.length === 1) throw new Error('interrupted')
+      return { status: 'completed', layerUrls: ['https://cdn.example/base.png', 'https://cdn.example/front.png'] }
+    },
+  })
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.ok(url.startsWith('/api/layers/apimart/'))
+    const body = JSON.parse(init.body)
+    assert.equal(body.apiKey, undefined)
+    assert.equal(body.task, 'decomposition')
+    assert.equal(body.model, model)
+    return Response.json(await (url.endsWith('/submit') ? h.service.martSubmit(body) : h.service.martStatus(body)))
+  })
+  const input = { provider: 'apimart', imageUrl: outputs[0].toDataURL('image/png'), width: 32, height: 18, numLayers: 3,
+    layerDescriptions: ['背景', '产品', '文字'], caption: '保留反光' }
+  const receipt = await submitNanoLayerSplit(input, access)
+  assert.equal(receipt.model, model)
+  assert.doesNotMatch(JSON.stringify(receipt), /apiKey|mart-test|endpoint|base64/)
+  assert.equal(submissions[0].config.layerDecomposition, true)
+  assert.match(submissions[0].prompt, /3 个.*背景[\s\S]*1. 背景\n2. 产品\n3. 文字\n保留反光/)
+  assert.equal(submissions[0].refs.length, 1)
+  await assert.rejects(collectLayerSplit(receipt, () => {}, undefined, input.imageUrl, access), /interrupted/)
+  const resumed = { ...access, apiKey: 'updated' }
+  const doc = await collectLayerSplit(plain(receipt), () => {}, undefined, input.imageUrl, resumed)
+  assert.equal(submissions.length, 1)
+  assert.deepEqual(reads.map(r => [r.id, r.config.apiKey]), [['task_split_123', 'mart-test'], ['task_split_123', 'updated']])
+  assert.deepEqual(doc.layers.map(layer => [layer.name, layer.locked]), [['背景', true], ['图层 2', false]])
+  for (const [i, layer] of doc.layers.entries()) {
+    const bytes = await readFile(path.join(h.cacheDir, path.basename(layer.imageUrl)))
+    assert.deepEqual(bytes, outputs[i].toBuffer('image/png'))
+    assert.equal(h.calls[i].headers, undefined)
+  }
+})
+
+test('API Mart split validates models, counts and credentials and can submit an empty user caption', async () => {
+  const model = apiMartNanoBanana3Model.id
+  const input = { model, task: 'decomposition', imageUrl: pngUrl, numLayers: 7,
+    config: { apiKey: 'key', endpoint: 'https://api.apimart.ai/v1/images/generations' } }
+  const requests = []
+  const h = await serviceHarness([], {
+    imageModels: { [model]: apiMartNanoBanana3Model, 'seedream-5-5': {} },
+    submitMart: async (cfg, prompt) => { requests.push(prompt); return { requestId: job.requestId } },
+    readMart: async () => ({ status: 'completed', layerUrls: ['https://cdn.example/bg.png', 'http://localhost/x.png'] }),
+  })
+  for (const patch of [{ config: {} }, { model: 'seedream-5-5' }, { numLayers: 8 }, { numLayers: 1 }, { layerDescriptions: ['主体'] }]) {
+    await assert.rejects(h.service.martSubmit({ ...input, ...patch }), err => err.statusCode === 400)
+  }
+  await h.service.martSubmit(input)
+  assert.equal(requests.length, 1)
+  assert.match(requests[0], /7 个.*透明前景/)
+  await assert.rejects(h.service.martStatus({ ...input, requestId: job.requestId }), /不受支持/)
+  assert.equal(h.calls.length, 0)
+})
+
 test('invalid inputs and missing key do not make paid requests', async () => {
   const h = await serviceHarness([])
   const input = { apiKey: 'test', model: nanoDecompositionModel, imageUrl: pngUrl, numLayers: 4 }
@@ -177,7 +267,7 @@ test('safety checker failure does not cache or expose blocked images', async () 
   assert.equal(h.calls.length, 1)
 })
 
-test('PSD round trip preserves original dimensions, top-to-bottom order, opacity, names, hidden flags and alpha', async () => {
+test('PSD round trip preserves original dimensions, bottom-to-top order, opacity, names, hidden flags and alpha', async () => {
   globalThis.document = { createElement: () => createCanvas(1, 1) }
   globalThis.Image = Image
   const doc = sampleDoc()
@@ -197,9 +287,9 @@ test('PSD round trip preserves original dimensions, top-to-bottom order, opacity
   const output = writePsd(buildLayerPsd(doc, composite, bitmaps))
   const restored = readPsd(output, { useImageData: true })
   assert.equal(restored.width, 300); assert.equal(restored.height, 180)
-  assert.deepEqual(restored.children.map(layer => layer.name), ['隐藏备用', '透明红色主体', '原始背景'])
-  assert.equal(restored.children[0].hidden, true)
-  assert.equal(restored.children[0].left, 9); assert.equal(restored.children[0].top, 12)
+  assert.deepEqual(restored.children.map(layer => layer.name), ['原始背景', '透明红色主体', '隐藏备用'])
+  assert.equal(restored.children[2].hidden, true)
+  assert.equal(restored.children[2].left, 9); assert.equal(restored.children[2].top, 12)
   assert.ok(Math.abs(restored.children[1].opacity - 0.6) < 1 / 255)
   const alpha = restored.children[1].imageData
   assert.equal(alpha.data[3], 0)
@@ -207,6 +297,107 @@ test('PSD round trip preserves original dimensions, top-to-bottom order, opacity
   const actual = Array.from(restored.imageData.data.slice((90 * 300 + 150) * 4, (90 * 300 + 150) * 4 + 4))
   const expected = Array.from(composite.getContext('2d').getImageData(150, 90, 1, 1).data)
   assert.deepEqual(actual, expected)
+  // A correct embedded preview can hide a background that covers the editable foreground.
+  const rebuilt = createCanvas(doc.width, doc.height).getContext('2d')
+  for (const layer of restored.children) {
+    if (layer.hidden) continue
+    const bitmap = createCanvas(layer.imageData.width, layer.imageData.height)
+    bitmap.getContext('2d').putImageData(layer.imageData, 0, 0)
+    rebuilt.globalAlpha = layer.opacity
+    rebuilt.drawImage(bitmap, layer.left, layer.top)
+  }
+  assert.deepEqual(Array.from(rebuilt.getImageData(150, 90, 1, 1).data), expected)
+})
+
+test('exploded sheets have a tall near-left edge, recede in depth and fit the viewport', () => {
+  for (const [width, height, count, gap] of [[960, 540, 5, 0], [960, 540, 6, 48], [300, 475, 16, 100]]) {
+    const paper = { width, height }, viewport = { width: width + 48, height: height + 20 }
+    const camera = layerStackCamera(paper, viewport, count, gap, true)
+    const yaw = camera.yaw * Math.PI / 180
+    function project(x, y, index) {
+      const z = (index + 1 - count) * camera.spacing
+      const w = 1 - (z * Math.cos(yaw) - x * Math.sin(yaw)) / camera.distance
+      assert.ok(w > 0)
+      return { x: viewport.width / 2 + camera.x + camera.scale * (x * Math.cos(yaw) + z * Math.sin(yaw)) / w,
+        y: viewport.height / 2 + height * (layerHorizon - .5) + camera.y + camera.scale * y / w }
+    }
+    const left = -width / 2, right = width / 2, top = -height * layerHorizon, bottom = top + height
+    const edgeHeight = (x, index) => project(x, bottom, index).y - project(x, top, index).y
+    for (let index = 0; index < count; index++) {
+      for (const x of [left, right]) for (const y of [top, bottom]) {
+        const p = project(x, y, index)
+        assert.ok(p.x >= 0 && p.x <= viewport.width && p.y >= 0 && p.y <= viewport.height)
+      }
+      assert.ok(project(left, top, index).y < project(right, top, index).y)
+      assert.ok(project(left, bottom, index).y > project(right, bottom, index).y)
+    }
+    const ratio = edgeHeight(left, count - 1) / edgeHeight(right, count - 1)
+    assert.ok(ratio > 1.9 && ratio < 2.1)
+    if (gap) assert.ok(edgeHeight(0, count - 1) > edgeHeight(0, 0))
+    else assert.deepEqual(project(left, top, 0), project(left, top, count - 1))
+    const flat = layerStackCamera(paper, viewport, count, gap, false)
+    assert.deepEqual([flat.yaw, flat.scale, flat.x, flat.y, flat.spacing], [0, 1, 0, 0, 0])
+  }
+})
+
+test('perspective picking reconstructs source points on both sides of a translated sheet', () => {
+  const matrix = { m11: .66, m12: -.025, m14: 1 / 900, m22: .78, m41: -34, m42: 12, m44: 1.18 }
+  for (const [x, y] of [[-320, -170], [-265, 155], [0, 0], [285, -151], [320, 170]]) {
+    const w = matrix.m14 * x + matrix.m44
+    const screen = { x: (matrix.m11 * x + matrix.m41) / w, y: (matrix.m12 * x + matrix.m22 * y + matrix.m42) / w }
+    const point = unprojectLayerPoint(matrix, screen)
+    assert.ok(Math.abs(point.x - x) < 1e-8 && Math.abs(point.y - y) < 1e-8)
+  }
+  assert.equal(unprojectLayerPoint(matrix, { x: matrix.m11 / matrix.m14, y: 0 }), undefined)
+  assert.equal(unprojectLayerPoint(matrix, { x: 1200, y: 0 }), undefined)
+})
+
+test('picking follows raster alpha across scan strips and resizing anchors the opposite content corner', async () => {
+  globalThis.document = { createElement: () => createCanvas(1, 1) }
+  globalThis.Image = Image
+  const canvas = createCanvas(21, 200), ctx = canvas.getContext('2d')
+  ctx.fillRect(4, 110, 13, 80); ctx.clearRect(5, 120, 9, 40)
+  const alpha = readLayerAlpha(await loadLayerImage(canvas.toDataURL('image/png')))
+  assert.deepEqual(alpha.bounds, { x: 4, y: 110, width: 13, height: 80 })
+  const layer = { x: 10, y: -10, width: 42, height: 400 }
+  const frame = layerFrame(layer), bounds = contentFrame(frame, alpha)
+  assert.deepEqual(bounds, { x: 18, y: 210, width: 26, height: 160 })
+  assert.equal(hitLayer({ x: 30, y: 250 }, frame, alpha), false)
+  assert.equal(hitLayer({ x: 18, y: 280 }, frame, alpha), true)
+  const transform = resizeLayerContent(identityTransform, bounds, 'nw', { x: -13, y: -80 })
+  const resized = contentFrame(layerFrame(layer, transform), alpha)
+  assert.equal(transform.scale, 1.5)
+  assert.equal(resized.x + resized.width, bounds.x + bounds.width)
+  assert.equal(resized.y + resized.height, bounds.y + bounds.height)
+  const move = moveLayerContent(identityTransform, bounds, { x: 70, y: -89 }, { width: 200, height: 400 }, { x: 3, y: 3 })
+  assert.deepEqual(move, { transform: { x: 69, y: -90, scale: 1 }, guideX: true, guideY: true })
+  const legacy = sampleDoc()
+  for (const item of legacy.layers) delete item.locked
+  const upgraded = withLayerLocks(legacy), reordered = moveRasterLayer(upgraded, upgraded.layers[0].id, 1)
+  assert.deepEqual(withLayerLocks(reordered).layers.map(l => l.locked), [false, true])
+  assert.ok(legacy.layers.every(item => item.locked === undefined))
+})
+
+test('transformed layer PNG placement and reopened PSD reproduce 2D pixels including off-canvas bounds', async () => {
+  globalThis.document = { createElement: () => createCanvas(1, 1) }
+  globalThis.Image = Image
+  const canvas = createCanvas(40, 30), ctx = canvas.getContext('2d')
+  ctx.fillStyle = '#ff550080'; ctx.fillRect(5, 7, 19, 11); ctx.clearRect(7, 9, 4, 4)
+  const doc = createLayerDocument({ ...job, width: 80, height: 60 }, [{ width: 40, height: 30, imageUrl: canvas.toDataURL('image/png') }])
+  const layer = { ...doc.layers[0], transform: { x: -23.5, y: 3.75, scale: 1.5 } }
+  doc.layers = [layer]
+  const bitmap = await rasterizeLayer(layer)
+  assert.ok(bitmap.left < 0 && bitmap.canvas.width < layerFrame(layer).width)
+  const composite = await renderLayerDocument(doc)
+  const pasted = createCanvas(doc.width, doc.height)
+  pasted.getContext('2d').drawImage(bitmap.canvas, bitmap.left, bitmap.top)
+  const pixels = surface => surface.getContext('2d').getImageData(0, 0, doc.width, doc.height).data
+  assert.deepEqual(pixels(pasted), pixels(composite))
+  const psd = readPsd(writePsd(buildLayerPsd(doc, composite, new Map([[layer.id, bitmap]])), { noBackground: true }), { useImageData: true })
+  const restored = psd.children[0]
+  assert.deepEqual([restored.left, restored.top], [bitmap.left, bitmap.top])
+  assert.equal(restored.protected.position, true)
+  assert.deepEqual(restored.imageData.data, bitmap.canvas.getContext('2d').getImageData(0, 0, bitmap.canvas.width, bitmap.canvas.height).data)
 })
 
 test('layer edits keep source document immutable and exported sizes are bounded', () => {
@@ -217,6 +408,7 @@ test('layer edits keep source document immutable and exported sizes are bounded'
   assert.equal(JSON.stringify(doc), before)
   assert.throws(() => validateLayerDocument({ ...doc, width: 20000, height: 20000 }), /尺寸/)
   assert.throws(() => validateLayerDocument({ ...doc, layers: [{ ...doc.layers[0], opacity: NaN }] }), /属性/)
+  assert.throws(() => validateLayerDocument({ ...doc, layers: [{ ...doc.layers[0], transform: { x: 0, y: 0, scale: -1 } }] }), /位置或缩放/)
 })
 
 function functionsFrom(file, names, dependencies = {}) {
@@ -260,10 +452,13 @@ test('Run creates a connected result with exact source dimensions; failures reta
   let index = 0
   const submissions = []
   const context = functionsFrom('src/App.tsx', ['submitLayerSplit', 'finishLayerSplit'], {
-    AbortController, Map, nanoDecompositionModel, nanoBanana3Model, layerSplitSession: { nodeId: 'original' },
+    AbortController, Map, apiMartNanoBanana3Model, nanoBanana3Model, layerSplitSession: { nodeId: 'original' },
     nodes: [{ id: 'original', position: { x: 0, y: 0 }, data: { imageUrl: '/original.png', title: '原图' } }], edges: [],
-    cacheCanvasImage: async () => '/cache.png', prepareNanoLayerInput: async imageUrl => ({ imageUrl, aspectRatio: '9:16' }),
-    layerRequest: async (operation, payload) => { submissions.push([operation, payload.model]); return { requestId: job.requestId } },
+    cacheCanvasImage: async () => '/cache.png',
+    submitNanoLayerSplit: async (input, access) => {
+      submissions.push([input.provider, access])
+      return { ...job, model: nanoDecompositionModel, width: input.width, height: input.height }
+    },
     findImageResultPosition: node => node.position,
     id: prefix => `${prefix}-${++index}`, MarkerType: { ArrowClosed: 'arrow' }, workflowEdgeColor: '#aaa', imageInputHandlePrefix: 'image-',
     activeLayerRunsRef: { current: new Map() },
@@ -273,9 +468,9 @@ test('Run creates a connected result with exact source dimensions; failures reta
   context.setNodes = updater => { context.nodes = updater(context.nodes) }
   context.setEdges = updater => { context.edges = updater(context.edges) }
   context.setLayerSplitSession = value => { context.layerSplitSession = value }
-  await context.submitLayerSplit({ imageUrl: pngUrl, width: 1200, height: 2132, numLayers: 4, caption: 'test' })
+  await context.submitLayerSplit({ provider: 'fal', imageUrl: pngUrl, width: 1200, height: 2132, numLayers: 4, caption: 'test' })
   await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(submissions, [['submit', nanoDecompositionModel]])
+  assert.deepEqual(submissions, [['fal', undefined]])
   assert.equal(context.nodes.length, 2)
   const node = context.nodes[1]
   assert.equal(node.data.layerSplitJob.model, nanoDecompositionModel)
@@ -298,6 +493,8 @@ test('local ZIP round trip includes all transparent layer assets', { skip: !proc
   })
   const doc = sampleDoc()
   const session = await context.startProjectPackage()
+  doc.layers[1].transform = { x: -17.5, y: 14, scale: 1.25 }
+  doc.layers[1].locked = true
   const packaged = await context.buildPackageProject(session, 'Layer test', [{ id: 'layers', data: { kind: 'image', imageUrl: pngUrl, sourceImageUrl: pngUrl, layerDocument: doc } }], [], [])
   const zip = await localFetch(`/api/projects/package/finish?sessionId=${session}&filename=layer-qa.zip&download=1`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(packaged) })
   assert.equal(zip.status, 200)
@@ -306,6 +503,8 @@ test('local ZIP round trip includes all transparent layer assets', { skip: !proc
   const data = await restored.json()
   assert.equal(restored.status, 200, data.error)
   for (const [index, layer] of data.project.nodes[0].data.layerDocument.layers.entries()) {
+    assert.deepEqual(layer.transform, doc.layers[index].transform)
+    assert.equal(layer.locked, doc.layers[index].locked)
     const asset = await localFetch(layer.imageUrl)
     assert.deepEqual(Buffer.from(await asset.arrayBuffer()), images[index].toBuffer('image/png'))
   }

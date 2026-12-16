@@ -1,7 +1,7 @@
 export type PixelSize = { width: number; height: number }
 export type OutpaintSide = 'top' | 'right' | 'bottom' | 'left'
 export type OutpaintInsets = Record<OutpaintSide, number>
-export type OutpaintProvider = 'apimart' | 'fal' | 'mock'
+export type OutpaintProvider = 'apimart' | 'fal' | 'openai' | 'mock'
 export type OutpaintSettings = {
   insets: OutpaintInsets
   preset: string

@@ -53,6 +53,8 @@ import {
   Save,
   ScanSearch,
   ScanText,
+  Scissors,
+  Clapperboard,
   Settings,
   Trash2,
   Upload,
@@ -61,7 +63,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import brandLogo from './assets/brand-logo.png'
 import promptLibraryMarkdown from '../提示词.md?raw'
@@ -70,12 +72,19 @@ import GenerationSelect from './GenerationSelect'
 import { DisconnectibleEdge, WorkflowConnectionLine, WirePreview } from './WorkflowEdge'
 import { settleWireDrag } from './wireTiming'
 import ResultMediaPreview, { type ResultMedia } from './ResultMediaPreview'
+import { runSeedance, SeedanceRejected, seedancePreviewUrl, draftNotice, type SeedanceJob, type SeedanceEditRequest, type SeedanceInputs, type SeedanceResolution } from './seedance'
+import SeedanceFinalDialog from './SeedanceFinalDialog'
 import ResultVersionPicker, { DeleteVersionDialog } from './ResultVersionPicker'
 import ReversePromptStudio, { type ReversePromptTarget } from './ReversePromptStudio'
 import { includeCurrentResults, indexResultVersions, nodeResultVersions, versionCopyFields, versionMedia, versionsAfterDeletion, withoutVersionRecord, withVersionReversePrompt, type GenerationRecord, type NodeResultVersions, type ResultVersion, type VersionChoice } from './resultVersions'
 import { collectResultAssets, useResultAssetCleanup } from './resultAssets'
 import './App.css'
 import './ControlTheme.css'
+import AssistantSettings from './AssistantSettings'
+import { assistantCanvas, assistantPrompt, type AssistantPlan } from './assistantCanvas'
+import type { AssistantProvider } from './assistantClient'
+import { assistantId } from './assistantHistory'
+import { loadAssistantSkills } from './assistantSkills'
 import { generationPromptText, migrateLegacyPromptNodes } from './workflowPrompts'
 import { canvasMediaClipboardType, createCanvasMediaClipboard, createDraggedMediaNodes, createPastedMediaNodes, mediaDataForCopy, parseCanvasMediaClipboard, serializeCanvasMediaClipboard, type CanvasMediaClipboard } from './canvasMediaClipboard'
 import {
@@ -91,10 +100,9 @@ import { sketchGenerationInstruction, sketchSceneIds, type SketchDocument, type 
 import type { ElementEditOperation, ElementEditResult } from './ElementEditStudio'
 import type { MultiAngleModelOption, MultiAngleResult } from './MultiAngleStudio'
 import type { LayerFillOptions } from './layerFill'
-import type { LayerSplitInput } from './LayerSplitStudio'
 import { renderLayerDocument, saveLayerBlob as downloadBlob, type LayerDocument, type LayerSplitJob, type RasterLayer } from './layerDocument'
 import { imageAsDataUrl, readCanvasImageFile, isLocalCanvas } from './imageDownload'
-import { collectLayerSplit, layerRequest, prepareNanoLayerInput } from './layerSplitClient'
+import { collectLayerSplit, submitNanoLayerSplit, type LayerSplitInput } from './layerSplitClient'
 import { editMaskedElement, mapFineDraftImages, type FineLayerDraft } from './fineLayerDocument'
 import { collectUpscale, upscaleRequest } from './upscaleClient'
 import { upscaleDimensions, upscaleModes, type UpscaleInput, type UpscaleJob } from './upscale'
@@ -105,7 +113,11 @@ import FalSettings from './FalSettings'
 import FalServiceStatus from './FalServiceStatus'
 import { useFalConfig } from './useFalConfig'
 import { falConfigReady } from './falConfig'
-import { nanoDecompositionModel, falImageEndpoint, falImageReferenceLimit, nanoBanana3Model } from './falImageModels'
+import { apiMartNanoBanana3Model, falImageEndpoint, falImageReferenceLimit, imageModelForProvider, nanoBanana3Model, nearestFalAspectRatio, supportsTransparentPng } from './falImageModels'
+import OpenAISettings from './OpenAISettings'
+import { useOpenAIConfigured } from './useOpenAIConfigured'
+import { requestOpenAIImage } from './openAIClient'
+import { openAIModelIds, openAIReferenceLimit, openAIResolutions } from './openAIImages'
 import { requestFalImage } from './falImageClient'
 import { apiMartVideoModels, happyWanAspectRatio, happyWanAspectRatios, videoCanvasSize, type ApiMartVideoModelOption, type VideoResolutionTier } from './apiMartVideoModels'
 import OutpaintStudio, { type OutpaintSession } from './OutpaintStudio'
@@ -114,6 +126,7 @@ import { compositeOutpaint, outpaintInputs, rasterSize } from './outpaintCanvas'
 import { collectOutpaint, FinishedOutpaintError, submitOutpaint } from './outpaintClient'
 import { keepOutpaint, forgetOutpaint, pendingOutpaintCount, readPendingOutpaints, type PendingOutpaint } from './outpaintRecovery'
 
+const VideoEditStudio = lazy(() => import('./VideoEditStudio'))
 const Model3DStudio = lazy(() => import('./Model3DStudio'))
 const SketchStudio = lazy(() => import('./SketchStudio'))
 const ElementEditStudio = lazy(() => import('./ElementEditStudio'))
@@ -157,6 +170,8 @@ function parsePromptLibrary(markdown: string): PromptLibraryItem[] {
 }
 
 const promptLibrary = parsePromptLibrary(promptLibraryMarkdown)
+const assistantSkills = loadAssistantSkills(() => promptLibrary)
+const CanvasAssistant = lazy(() => import('./CanvasAssistant'))
 
 const repaintBrushOptions: Record<
   RepaintBrushColor,
@@ -190,16 +205,17 @@ function repaintPromptBody(prompt: string) {
 function repaintPromptWithColor(prompt: string, brushColor: RepaintBrushColor) {
   return `${repaintBrushOptions[brushColor].prefix}${repaintPromptBody(prompt)}`
 }
-type ImageProvider = 'apimart' | 'fal'
+type ImageProvider = 'apimart' | 'fal' | 'openai'
 type ApiMode = 'mock' | ImageProvider
 
 const apiModeOptions: Array<{ value: ApiMode; label: string }> = [
   { value: 'apimart', label: 'API Mart 图像 / 视频' },
+  { value: 'openai', label: 'OpenAI 官方图像生成' },
   { value: 'fal', label: 'fal 图像生成' },
   { value: 'mock', label: '本地模拟' },
 ]
 type AspectRatioValue = '16:9' | '3:2' | '4:3' | '1:1' | '3:4' | '2:3' | '9:16'
-type ImageResolutionTier = '1K' | '1.5K' | '2K' | '3K' | '4K'
+type ImageResolutionTier = '1K' | '1.5K' | '2K' | '3K' | '4K' | '8K'
 
 type ApiConfig = {
   mode: ApiMode
@@ -304,6 +320,16 @@ type WorkflowNodeData = {
   referenceSizeInputUrl?: string
   videoResolution?: VideoResolutionTier
   videoDuration?: number
+  seedanceDraft?: boolean
+  seedance?: SeedanceJob
+  seedancePending?: SeedanceJob
+  seedanceProgress?: string
+  seedanceEditNode?: boolean
+  onDraftMode?: (id: string, draft: boolean) => void
+  onVideoEdit?: (id: string, compare: boolean) => void
+  onVideoFinal?: (id: string, job: SeedanceJob) => void
+  onVideoResume?: (id: string) => void
+  onVideoDismiss?: (id: string) => void
   lightDirection?: LightDirection
   model3DSceneId?: string
   sketch?: SketchDocument
@@ -682,6 +708,7 @@ function promptWithLightDirection(prompt: string, value?: Partial<LightDirection
 
 type ProjectFile = {
   version: 1 | 2 | 3
+  assistantProjectId?: string
   projectName: string
   nodes: WorkflowNode[]
   edges: Edge[]
@@ -738,7 +765,7 @@ type GroupDialogState =
 
 const API_STORAGE_KEY = 'node-banana-api-config'
 const API_PROFILE_STORAGE_KEY_PREFIX = 'node-banana-api-profile:'
-const removedApiModes = ['agnes', 'openai', 'custom', 'volcengine', 'grsai', 'change2pro'] as const
+const removedApiModes = ['agnes', 'custom', 'volcengine', 'grsai', 'change2pro'] as const
 
 const defaultApiConfig: ApiConfig = {
   mode: 'mock',
@@ -785,6 +812,7 @@ const apiMartModels: ApiMartModelOption[] = [
     // Website reference limit; API Mart does not document a fixed count.
     maxReferenceImages: 14,
   },
+  { ...apiMartNanoBanana3Model, resolutions: [...apiMartNanoBanana3Model.resolutions] },
   {
     id: 'gpt-image-2.5-flare',
     label: 'GPT Image 2.5 Flare',
@@ -850,17 +878,19 @@ function findCanvasImageModel(model: string) {
   return apiMartModels.find((option) => option.id === modelId) ?? falImageModels.find(option => option.id === modelId) ?? apiMartModels[0]
 }
 
-const falImageModels: ApiMartModelOption[] = apiMartModels
-  .filter(model => falImageEndpoint(model.id))
-  .flatMap(model => {
-    const option = { ...model, maxReferenceImages: falImageReferenceLimit(model.id) }
-    if (model.id === 'gemini-nano-banana-2.1') {
-      return [option, { ...nanoBanana3Model, resolutions: [...nanoBanana3Model.resolutions] }]
-    }
-    return [option]
-  })
+const falImageModels: ApiMartModelOption[] = apiMartModels.flatMap(model => {
+  if (model.id === apiMartNanoBanana3Model.id) return [{ ...nanoBanana3Model, resolutions: [...nanoBanana3Model.resolutions] }]
+  if (!falImageEndpoint(model.id)) return []
+  return [{ ...model, maxReferenceImages: falImageReferenceLimit(model.id) }]
+})
+
+const openAIModels: ApiMartModelOption[] = openAIModelIds.map(id => ({
+  id, label: apiModelDisplayName(id), defaultResolution: '1K',
+  resolutions: [...openAIResolutions], maxReferenceImages: openAIReferenceLimit,
+}))
 
 function providerImageModels(mode: ApiMode) {
+  if (mode === 'openai') return openAIModels
   if (mode === 'fal') return falImageModels
   if (mode === 'apimart') return apiMartModels
 }
@@ -872,11 +902,11 @@ function referenceEditModels(mode: ApiMode) {
 }
 
 function imageProviderForMode(mode: ApiMode) {
-  return mode === 'fal' || mode === 'apimart' ? mode : undefined
+  return mode === 'fal' || mode === 'apimart' || mode === 'openai' ? mode : undefined
 }
 
 function nodeImageConfig(config: ApiConfig, data?: Pick<WorkflowNodeData, 'kind' | 'imageProvider' | 'model' | 'imageSize'>): ApiConfig {
-  const mode = data?.imageProvider === 'fal' || data?.imageProvider === 'apimart' ? data.imageProvider : config.mode
+  const mode = data?.imageProvider === 'fal' || data?.imageProvider === 'apimart' || data?.imageProvider === 'openai' ? data.imageProvider : config.mode
   const models = providerImageModels(mode)
   if (!models) return config
   const base = mode === config.mode ? config : {
@@ -886,10 +916,11 @@ function nodeImageConfig(config: ApiConfig, data?: Pick<WorkflowNodeData, 'kind'
     size: config.size,
   }
   const selected = data?.kind === 'image' && data.model ? data.model : base.model
-  const model = models.find(item => item.id === (selected === 'gpt-image-2.6' ? 'gpt-image-2.6-flare' : selected)) ?? models[0]
+  const modelId = imageModelForProvider(selected, mode)
+  const model = models.find(item => item.id === modelId) ?? models[0]
   const tier = data?.kind === 'image' ? data.imageSize ?? base.imageSize : base.imageSize
   return {
-    ...base, ...(mode === 'fal' && { apiKey: '', endpoint: '' }),
+    ...base, ...(mode !== 'apimart' && { apiKey: '', endpoint: '' }),
     mode, model: model.id,
     imageSize: model.resolutions.includes(tier) ? tier : model.defaultResolution,
   }
@@ -914,6 +945,7 @@ function apiProfileStorageKey(mode: ApiMode) {
 
 function apiModePreset(mode: ApiMode): Partial<ApiConfig> {
   if (mode === 'apimart') return apiMartApiConfig
+  if (mode === 'openai') return { mode, model: openAIModels[0].id, imageSize: openAIModels[0].defaultResolution, apiKey: '', endpoint: '' }
   if (mode === 'fal') return { mode, model: falImageModels[0].id, imageSize: falImageModels[0].defaultResolution, apiKey: '', endpoint: '' }
   return { ...defaultApiConfig, mode: 'mock' }
 }
@@ -1109,15 +1141,15 @@ function findImageResultPosition(
 }
 
 function isApiMode(value: unknown): value is ApiMode {
-  return value === 'apimart' || value === 'fal' || value === 'mock'
+  return value === 'apimart' || value === 'openai' || value === 'fal' || value === 'mock'
 }
 
 function normalizeApiConfig(mode: ApiMode, value: Partial<ApiConfig>): ApiConfig {
   const size = typeof value.size === 'string' ? value.size : defaultApiConfig.size
   if (mode === 'mock') return { ...defaultApiConfig, size }
   const defaults = { ...defaultApiConfig, ...apiModePreset(mode) }
-  const models = mode === 'fal' ? falImageModels : apiMartModels
-  const selected = value.model === 'gpt-image-2.6' ? 'gpt-image-2.6-flare' : value.model
+  const models = providerImageModels(mode)!
+  const selected = imageModelForProvider(value.model ?? '', mode)
   const model = models.find(entry => entry.id === selected) ?? models[0]
   const video = findApiMartVideoModel(value.videoModel)
   const duration = Number(value.videoDuration ?? video.defaultDuration)
@@ -1169,6 +1201,7 @@ function readStoredApiConfig(): ApiConfig {
       if (key?.startsWith('node-banana-change2pro-profile:')) store.removeItem(key)
     }
     readStoredApiProfile('apimart')
+    readStoredApiProfile('openai')
     readStoredApiProfile('fal')
     return readApiStorage(API_STORAGE_KEY) ?? defaultApiConfig
   } catch { return defaultApiConfig }
@@ -1256,6 +1289,7 @@ function cleanNode(node: WorkflowNode): WorkflowNode {
   void promptMentionOptions
   // Older project packages also included computed card/port state from React Flow.
   for (const key of [
+    'onDraftMode', 'onVideoEdit', 'onVideoFinal', 'onVideoResume', 'onVideoDismiss', 'seedanceProgress',
     'generationPanelOpen', 'generationModelOptions', 'imageResolutionOptions', 'resultCopied', 'referenceSizeInputUrl',
     'imageInputConnected', 'imageInputSlots', 'videoInputConnected', 'videoInputSlots', 'outputConnected',
   ] as const) delete data[key]
@@ -1329,6 +1363,8 @@ function normalizeImportedProject(project: Partial<ProjectFile>): ProjectFile {
   return {
     version: project.version === 3 ? 3 : project.version === 2 ? 2 : 1,
     projectName: project.projectName || '导入项目',
+    ...(typeof project.assistantProjectId === 'string' && /^[\da-f-]{36}$/i.test(project.assistantProjectId)
+      && { assistantProjectId: project.assistantProjectId }),
     nodes,
     edges: normalizeImageInputEdges(migrated.edges, nodes),
     history,
@@ -1405,6 +1441,7 @@ async function buildPackageProject(
   nodes: WorkflowNode[],
   edges: Edge[],
   history: GenerationRecord[],
+  assistantProjectId?: string,
 ) {
   const imageCache = new Map<string, string>()
   const videoCache = new Map<string, string>()
@@ -1429,6 +1466,13 @@ async function buildPackageProject(
     return relativePath
   }
 
+  async function packageSeedance(job: SeedanceJob) {
+    if (!job.edit) return job
+    const sourceUrl = (await cacheVideo(job.edit.sourceUrl))!
+    const referenceImageUrls = await Promise.all((job.referenceImageUrls ?? []).map(async url => (await cacheImage(url))!))
+    return { ...job, edit: { ...job.edit, sourceUrl }, referenceImageUrls }
+  }
+
   const cleanNodes: WorkflowNode[] = []
   for (const node of nodes) {
     const clean = cleanNode(node)
@@ -1438,6 +1482,8 @@ async function buildPackageProject(
         ...clean.data,
         imageUrl: await cacheImage(clean.data.imageUrl),
         videoUrl: await cacheVideo(clean.data.videoUrl, clean.data.sourceName),
+        ...(clean.data.seedance && { seedance: await packageSeedance(clean.data.seedance) }),
+        ...(clean.data.seedancePending && { seedancePending: await packageSeedance(clean.data.seedancePending) }),
         sourceImageUrl: await cacheImage(clean.data.sourceImageUrl),
         ...(clean.data.outpaintBaseImageUrl && { outpaintBaseImageUrl: await cacheImage(clean.data.outpaintBaseImageUrl) }),
         ...(clean.data.outpaintGeneratedUrl && { outpaintGeneratedUrl: clean.data.outpaintJob ? undefined : await cacheImage(clean.data.outpaintGeneratedUrl) }),
@@ -1462,6 +1508,7 @@ async function buildPackageProject(
       ...item,
       imageUrl: await cacheImage(item.imageUrl),
       videoUrl: await cacheVideo(item.videoUrl),
+      ...(item.seedance && { seedance: await packageSeedance(item.seedance) }),
     })
   }
 
@@ -1507,6 +1554,7 @@ async function buildPackageProject(
   return {
     version: 3,
     projectName,
+    ...(assistantProjectId && { assistantProjectId }),
     nodes: cleanNodes,
     edges: edges.map(cleanEdge),
     history: historyWithMedia,
@@ -1711,11 +1759,20 @@ async function requestGeneratedImage(prompt: string, config: ApiConfig, referenc
     return createMockImage(prompt, config.size)
   }
 
+  const background = transparentBackground && supportsTransparentPng(config.mode, config.model)
+    ? { background: 'transparent' as const } : {}
   let imageUrl: string
+  if (config.mode === 'openai') {
+    imageUrl = await requestOpenAIImage({
+      prompt, model: config.model, size: config.size, imageSize: config.imageSize, referenceImageUrls, maskUrl,
+      ...background,
+    })
+    return cacheCanvasImage(imageUrl).catch(() => imageUrl)
+  }
   if (config.mode === 'fal') {
     imageUrl = await requestFalImage({
       prompt, model: config.model, size: config.size, imageSize: config.imageSize, referenceImageUrls, maskUrl,
-      ...(transparentBackground && config.model === nanoBanana3Model.id ? { background: 'transparent' as const } : {}),
+      ...background,
     })
     if (isLocalCanvas()) {
       try { return await cacheCanvasImage(imageUrl) } catch { return imageUrl }
@@ -1724,7 +1781,7 @@ async function requestGeneratedImage(prompt: string, config: ApiConfig, referenc
     const response = await fetch('/api/images/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, config, referenceImageUrls, maskUrl }),
+      body: JSON.stringify({ prompt, config, referenceImageUrls, maskUrl, ...background }),
     })
 
     const json = await response.json().catch(() => null)
@@ -1819,7 +1876,7 @@ async function validateReferenceVideoFile(file: File) {
   if (file.size > 100 * 1024 * 1024) throw new Error('单个参考视频不能超过 100 MB。')
   const metadata = await readVideoMetadata(file)
   if (!metadata.duration) throw new Error('无法读取参考视频时长，请重新选择。')
-  if (metadata.duration > 45.05) throw new Error('单个参考视频不能超过 45 秒。')
+  if (metadata.duration > 120.05) throw new Error('单个视频不能超过 120 秒。')
   return metadata
 }
 
@@ -1902,7 +1959,8 @@ async function readReferenceDimensions(url: string) {
 
 function referenceRequestSize(config: ApiConfig, width: number, height: number) {
   if (config.mode === 'mock') return `${width}x${height}`
-  if (config.mode === 'fal') return `${width}:${height}`
+  if (config.mode === 'fal' || config.mode === 'openai') return `${width}:${height}`
+  if (config.model === apiMartNanoBanana3Model.id) return nearestFalAspectRatio(width, height, apiMartNanoBanana3Model.ratios)
   const ratio = width / height
   if (config.mode === 'apimart' && config.model === 'midjourney-v8.2') {
     const limit = config.imageSize === '2K' ? 4 : 14
@@ -2253,7 +2311,8 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   const isLayerSplitResult = Boolean(data.layerDocument || data.layerSplitJob)
   const isUpscaleResult = Boolean(data.upscaleJob)
   const isDirectEditResult = isElementEditResult || isMultiAngleResult || isLayerSplitResult || isUpscaleResult || Boolean(data.layerElementName)
-  const supportsPromptMentions = (isImage || isVideo) && !isDirectEditResult
+  const isEditVideo = isVideo && data.seedanceEditNode
+  const supportsPromptMentions = (isImage || isVideo) && !isDirectEditResult && !isEditVideo
   const isReference = data.kind === 'reference'
   const isVideoReference = data.kind === 'video-reference'
   const isRepaint = data.kind === 'repaint'
@@ -2262,8 +2321,17 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   const isGenerating = data.status === 'generating'
   const versions = data.resultVersions
   const viewedVersion = versions?.items[versions.viewedIndex]
+  const shownJob = viewedVersion ? viewedVersion.seedance : data.seedance
+  const previewModel = viewedVersion?.model ?? data.model
+  // A previous version can still be transparent after changing the provider or turning the switch off.
+  const showAlpha = data.layerElementName || previewModel === nanoBanana3Model.id || previewModel === apiMartNanoBanana3Model.id ||
+    openAIModelIds.some(id => id === previewModel)
   const shownImageUrl = viewedVersion?.type === 'image' ? viewedVersion.url : data.imageUrl
   const shownVideoUrl = viewedVersion?.type === 'video' ? viewedVersion.url : data.videoUrl
+  function tryVideoPreview(video: HTMLVideoElement) {
+    const preview = shownVideoUrl && seedancePreviewUrl(shownVideoUrl)
+    if (preview && video.getAttribute('src') !== preview) video.src = preview
+  }
   const downloadSource = isVideo ? shownVideoUrl : shownImageUrl
   async function saveDisplayedMedia(save: WorkflowNodeData['onDownload']) {
     if (!save || !downloadSource) return
@@ -2318,12 +2386,14 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   const sourceWidth = data.sourceWidth || 1024
   const sourceHeight = data.sourceHeight || 1024
   const configuredModelName = data.model?.trim() || ''
-  const usesNodeModelSettings = data.apiMode === 'apimart' || data.apiMode === 'fal'
+  const usesNodeModelSettings = data.apiMode === 'apimart' || data.apiMode === 'fal' || data.apiMode === 'openai'
   const imageModelConfig = findCanvasImageModel(configuredModelName)
   const selectedImageSize = data.imageSize && imageModelConfig.resolutions.includes(data.imageSize)
     ? data.imageSize
     : data.imageSize || imageModelConfig.defaultResolution
   const videoModelConfig = findApiMartVideoModel(configuredModelName)
+  const isSeedance = isVideo && videoModelConfig.id === 'seedance-2.5'
+  const draftMode = isSeedance && data.seedanceDraft === true
   const isMuseVideo = isVideo && videoModelConfig.id === 'muse-video-ext'
   const selectedVideoResolution = data.videoResolution && videoModelConfig.resolutions.includes(data.videoResolution)
     ? data.videoResolution
@@ -2335,10 +2405,10 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   const panelOpen = supportsPromptMentions && (data.generationPanelOpen ?? selected)
   const imageResolutionOptions = data.imageResolutionOptions ?? (usesNodeModelSettings ? imageModelConfig.resolutions : [])
   const supportsReferenceVideo = isVideo && videoModelConfig.maxReferenceVideos > 0
-  const modelOptions = data.generationModelOptions ?? (isVideo ? apiMartVideoModels : data.apiMode === 'fal' ? falImageModels : usesNodeModelSettings ? apiMartModels : [{ id: configuredModelName, label: apiModelDisplayName(configuredModelName) || '当前模型' }])
+  const modelOptions = data.generationModelOptions ?? (isVideo ? apiMartVideoModels : providerImageModels(data.apiMode ?? 'mock') ?? [{ id: configuredModelName, label: apiModelDisplayName(configuredModelName) || '当前模型' }])
   const selectedModelId = isVideo ? videoModelConfig.id : usesNodeModelSettings ? imageModelConfig.id : configuredModelName
   const selectedModelLabel = modelOptions.find((model) => model.id === selectedModelId)?.label || apiModelDisplayName(configuredModelName) || '当前模型'
-  const nodeTitle = isUpscaleResult ? `高清修复 · ${data.upscaleJob!.factor}× · ${nodePixelSize.width} × ${nodePixelSize.height}` : data.layerElementName ? `图层 · ${data.layerElementName}` : isLayerSplitResult
+  const nodeTitle = isEditVideo ? '片段修改 · Seedance 2.5' : isUpscaleResult ? `高清修复 · ${data.upscaleJob!.factor}× · ${nodePixelSize.width} × ${nodePixelSize.height}` : data.layerElementName ? `图层 · ${data.layerElementName}` : isLayerSplitResult
     ? `分层结果 · ${data.layerDocument ? `${data.layerDocument.layers.length} 个图层` : '图层拆分'}`
     : isElementEditResult
     ? `元素编辑结果 · ${sourceWidth} × ${sourceHeight}`
@@ -2347,14 +2417,14 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
     : isReference || isVideoReference
       ? (data.sourceName || data.title)
       : isImage || isVideo
-        ? (isImage && data.apiMode === 'fal' ? 'fal · ' : '') + (apiModelDisplayName(configuredModelName) || data.title)
+        ? (isImage && data.apiMode === 'openai' ? 'OpenAI · ' : isImage && data.apiMode === 'fal' ? 'fal · ' : '') + (apiModelDisplayName(configuredModelName) || data.title)
         : data.title
-  const imageInputSlots = isImage || isVideo
+  const imageInputSlots = isEditVideo ? [] : isImage || isVideo
     ? data.imageInputSlots?.length
       ? data.imageInputSlots
       : [{ id: `${imageInputHandlePrefix}1`, index: 1, connected: false }]
     : [{ id: 'image', index: 1, connected: Boolean(data.imageInputConnected) }]
-  const videoInputSlots = supportsReferenceVideo
+  const videoInputSlots = isEditVideo ? [{ id: videoInputHandlePrefix + '1', index: 1, connected: !!data.videoInputConnected }] : supportsReferenceVideo
     ? data.videoInputSlots?.length
       ? data.videoInputSlots
       : [{ id: `${videoInputHandlePrefix}1`, index: 1, connected: false }]
@@ -2382,7 +2452,11 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
     }
     const panel = generationPanelRef.current
     const observer = new ResizeObserver(ensureVisible)
-    if (panel) observer.observe(panel)
+    if (panel) {
+      observer.observe(panel)
+      const canvas = panel.closest('.react-flow')
+      if (canvas) observer.observe(canvas)
+    }
     window.addEventListener('resize', ensureVisible)
     ensureVisible()
     return () => {
@@ -2434,6 +2508,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   }
 
   const selectNodeModel = (modelId: string) => {
+    if (modelId === selectedModelId) return
     if (isImage) data.onChangeImageModel?.(nodeId, modelId)
     if (isVideo) data.onChangeVideoModel?.(nodeId, modelId)
   }
@@ -2632,6 +2707,17 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
       style={{ width: cardWidth, minHeight: expandedPortHeight ? expandedPortHeight + 40 : undefined }}
       title={mediaDataForCopy(data) ? '按住 Alt 并用鼠标左键拖动，可创建保留提示词的独立副本' : undefined}
     >
+      {selected && (isVideo || isVideoReference) && !isGenerating && !data.seedancePending && (shownVideoUrl || shownJob?.edit) && (
+        <div className="image-context-actions nodrag nopan nowheel" role="toolbar" aria-label="视频操作"
+          onPointerDown={event => event.stopPropagation()}>
+          {shownVideoUrl && <button type="button" onClick={() => data.onVideoEdit?.(nodeId, false)}>
+            <Scissors size={14} />片段修改
+          </button>}
+          {shownJob?.edit && <button type="button" onClick={() => data.onVideoEdit?.(nodeId, true)}>
+            <RefreshCw size={14} />{shownVideoUrl ? '对比与调整' : '重新编辑'}
+          </button>}
+        </div>
+      )}
       {selected && (isReference || isImage || ((isOutpaint || isRepaint) && shownImageUrl)) && (
         <div
           className="image-context-actions nodrag nopan nowheel"
@@ -2714,7 +2800,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             ]
           })}
           {videoInputSlots.map((slot, index) => {
-            const label = `Video ${slot.index}`
+            const label = isEditVideo ? '原片' : `Video ${slot.index}`
             const top = inputPortTop(imageInputSlots.length + index)
             return [
               <span key={`${slot.id}-label`} className="node-port-label video-input-label" style={{ top }} aria-hidden="true">
@@ -2728,9 +2814,9 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
                 position={Position.Left}
                 className={`node-handle video-input-handle ${slot.connected ? 'connected' : ''}`}
                 style={{ top }}
-                isConnectable={!slot.connected}
+                isConnectable={!slot.connected && !isEditVideo}
                 aria-label={`${label} 输入`}
-                title={`连接到 ${label}，或向左拖出参考视频节点`}
+                title={isEditVideo ? "此版本使用编辑时的原片" : `连接到 ${label}，或向左拖出参考视频节点`}
               />,
             ]
           })}
@@ -2753,6 +2839,8 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
           ) : (
             <Wand2 size={15} />
           )}
+          {isVideo && !isGenerating && shownVideoUrl && shownJob?.draft && <b className="seedance-draft-badge" title={draftNotice(shownJob.createdAt)}>样片</b>}
+          {isVideo && !isGenerating && shownVideoUrl && shownJob?.draftTaskId && <b className="seedance-draft-badge">{shownJob.resolution === '4k' ? '4K' : '1080p'} 成片</b>}
           <span className={(isReference || isVideoReference) ? 'reference-file-title' : undefined} title={nodeTitle}>
             {nodeTitle}
           </span>
@@ -2808,7 +2896,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             </button>
           ) : (
             <img
-              className={`node-image${data.layerElementName || (viewedVersion?.model ?? data.model) === nanoBanana3Model.id ? ' node-image-alpha' : ''}`}
+              className={`node-image${showAlpha ? ' node-image-alpha' : ''}`}
               src={shownImageUrl}
               alt={isReference ? (data.sourceName || data.title) : data.title}
               draggable={false}
@@ -2842,11 +2930,13 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
           <video
             className="node-video nodrag nopan nowheel"
             src={data.videoUrl}
+            onError={event => tryVideoPreview(event.currentTarget)}
             controls
             playsInline
             preload="metadata"
             style={referencePixels && { aspectRatio: `auto ${referencePixels.width} / ${referencePixels.height}` }}
             onLoadedMetadata={({ currentTarget: video }) => {
+              if (!video.videoWidth) return tryVideoPreview(video)
               rememberDecodedSize(data.videoUrl, video.videoWidth, video.videoHeight)
               if (data.videoUrl && data.videoDurationSeconds !== video.duration) {
                 data.onResultVideoDuration?.(nodeId, data.videoUrl, video.duration)
@@ -2868,11 +2958,13 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             ref={resultVideoRef}
             className="node-video nodrag nopan nowheel"
             src={shownVideoUrl}
+            onError={event => tryVideoPreview(event.currentTarget)}
             controls
             playsInline
             preload="metadata"
             style={{ aspectRatio: nodeFrameAspectRatio }}
             onLoadedMetadata={({ currentTarget: video }) => {
+              if (!video.videoWidth) return tryVideoPreview(video)
               rememberDecodedSize(shownVideoUrl, video.videoWidth, video.videoHeight)
               if (video.duration !== viewedVersion?.videoDurationSeconds ||
                 (shownVideoUrl === data.videoUrl && video.duration !== data.videoDurationSeconds)) {
@@ -2889,13 +2981,13 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             {isGenerating ? (
               <div className="node-generation-field" role="status" aria-label="正在生成视频">
                 <span className="node-generation-frame" aria-hidden="true" />
-                <span className="node-generation-copy">正在生成视频...</span>
+                <span className="node-generation-copy">{data.seedanceProgress || '正在生成视频...'}</span>
               </div>
             ) : (
               <>
                 <Video size={30} />
                 <span>等待视频</span>
-                <small>在下方填写提示词，可连接参考素材</small>
+                <small>{isEditVideo ? '选中节点可重新编辑片段' : '在下方填写提示词，可连接参考素材'}</small>
               </>
             )}
           </div>
@@ -2903,6 +2995,15 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
       )}
 
       {data.error && <div className="node-error">{data.error}</div>}
+      {isVideo && !isGenerating && data.seedancePending && <div className="seedance-resume nodrag nopan">
+        <button type="button" onClick={() => data.onVideoResume?.(nodeId)}><RefreshCw size={13} />继续查询</button>
+        <button type="button" onClick={() => data.onVideoDismiss?.(nodeId)}>停止跟踪</button>
+      </div>}
+      {isVideo && !isGenerating && !data.seedancePending && shownVideoUrl && shownJob?.draft && shownJob.taskId &&
+        <button className="seedance-final nodrag nopan" type="button" title={draftNotice(shownJob.createdAt)}
+          onClick={() => data.onVideoFinal?.(nodeId, shownJob)}>
+          <Clapperboard size={14} />生成高清成片
+        </button>}
       {downloadError && downloadError.url === downloadSource && <div className="node-error" role="alert">{downloadError.message}</div>}
 
       {(
@@ -3064,7 +3165,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
               <GenerationSelect
                 label="生图 API" menuLabel="选择生图服务商"
                 value={data.imageProvider || 'default'}
-                options={[{ value: 'default', label: '跟随顶部' }, { value: 'apimart', label: 'API Mart' }, { value: 'fal', label: 'fal' }]}
+                options={[{ value: 'default', label: '跟随顶部' }, { value: 'apimart', label: 'API Mart' }, { value: 'openai', label: 'OpenAI' }, { value: 'fal', label: 'fal' }]}
                 disabled={isGenerating}
                 onChange={value => data.onChangeImageProvider?.(nodeId, value === 'default' ? undefined : value as ImageProvider)}
                 onOpen={() => ensurePanelVisibleRef.current?.(nodeId)}
@@ -3105,9 +3206,9 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             <GenerationSelect
               label={isVideo ? '视频像素大小' : '图像输出清晰度'}
               menuLabel="可选清晰度"
-              value={isVideo ? selectedVideoResolution : selectedImageSize}
+              value={draftMode ? '480p' : isVideo ? selectedVideoResolution : selectedImageSize}
               options={(isVideo ? videoModelConfig.resolutions : imageResolutionOptions.length ? imageResolutionOptions : [selectedImageSize]).map((resolution) => ({ value: resolution, label: resolution }))}
-              disabled={isGenerating || (isVideo ? videoModelConfig.resolutions.length < 2 : imageResolutionOptions.length < 2)}
+              disabled={isGenerating || draftMode || (isVideo ? videoModelConfig.resolutions.length < 2 : imageResolutionOptions.length < 2)}
               onChange={(value) => isVideo ? data.onChangeVideoResolution?.(nodeId, value as VideoResolutionTier) : data.onChangeImageSize?.(nodeId, value as ImageResolutionTier)}
               onOpen={() => ensurePanelVisibleRef.current?.(nodeId)}
             />
@@ -3125,7 +3226,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             </button>
           )}
         </div>
-        {isImage && data.apiMode === 'fal' && selectedModelId === nanoBanana3Model.id && (
+        {isImage && supportsTransparentPng(data.apiMode, selectedModelId) && (
           <label className="generation-transparency-setting">
             <input type="checkbox" role="switch" checked={data.transparentBackground === true} disabled={isGenerating}
               onChange={event => data.onChangeTransparentBackground?.(nodeId, event.target.checked)} />
@@ -3147,11 +3248,17 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
                 ? <span className="generation-panel-hint">固定 · 有声</span>
                 : <UnifiedRange min={videoModelConfig.minDuration} max={videoModelConfig.maxDuration} step={1} value={selectedVideoDuration} onValueChange={(duration) => data.onChangeVideoDuration?.(nodeId, duration)} disabled={isGenerating} aria-label={'视频生成时长 ' + selectedVideoDuration + ' 秒'} />}
             </label>
-            <button className="generation-submit generation-submit-run" type="button" onClick={() => data.onGenerate?.(nodeId)} disabled={isGenerating} aria-label={isGenerating ? '正在生成' : '运行视频生成'} title={isGenerating ? '正在生成' : '运行视频生成'}>
+            {isSeedance && <label className="seedance-toggle" title="480p 样片与高清成片分开计费">
+              <input type="checkbox" role="switch" checked={draftMode} disabled={isGenerating}
+                onChange={event => data.onDraftMode?.(nodeId, event.target.checked)} />
+              样片模式
+            </label>}
+            <button className="generation-submit generation-submit-run" type="button" onClick={() => data.onGenerate?.(nodeId)} disabled={isGenerating || !!data.seedancePending} aria-label={isGenerating ? '正在生成' : '运行视频生成'} title={isGenerating ? '正在生成' : '运行视频生成'}>
               {isGenerating ? <Loader2 size={15} className="export-spinner" /> : 'Run'}
             </button>
           </div>
         )}
+        {draftMode && <p className="generation-panel-hint">API Mart · 480p 样片与高清成片分别计费，建议在 3 天内转高清。</p>}
         {isMuseVideo && <p className="generation-panel-hint">最多 9 张参考图 · 原始大小合计 ≤ 11 MiB · 不支持参考视频</p>}
         {isHappyWan && <p className="generation-panel-hint">最多 50 张参考图、10 段参考视频，每段至少 2 秒，合计最多 45 秒。</p>}
       </section>
@@ -3163,7 +3270,21 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
 const workflowNodeTypes = { workflow: WorkflowCard }
 const workflowEdgeTypes = { disconnectible: DisconnectibleEdge } satisfies EdgeTypes
 
+// A tab keeps the graph only while a billable Seedance task is outstanding.
+// Normal project saves still use the ZIP package and never include API keys.
+const videoRecoveryKey = 'canvas:seedance:in-flight:v1'
+function readVideoRecovery() {
+  try {
+    const raw = sessionStorage.getItem(videoRecoveryKey)
+    if (raw) {
+      const project = normalizeImportedProject(JSON.parse(raw))
+      if (project.nodes.some(node => node.data.seedancePending)) return project
+    }
+  } catch { /* Browser storage may be disabled. */ }
+}
+
 export default function App() {
+  const [videoRecovery] = useState(readVideoRecovery)
   const importInputRef = useRef<HTMLInputElement>(null)
   const referenceInputRef = useRef<HTMLInputElement>(null)
   const referenceVideoInputRef = useRef<HTMLInputElement>(null)
@@ -3175,17 +3296,18 @@ export default function App() {
   const renderConnectionLine = useCallback((props: ConnectionLineComponentProps) => (
     <WorkflowConnectionLine {...props} startedAt={wireDragStartedAt.current ?? undefined} />
   ), [])
-  const [nodes, setNodes, onNodesChange] = useNodesState<WorkflowNode>([])
+  const [nodes, setNodes, onNodesChange] = useNodesState<WorkflowNode>(videoRecovery?.nodes ?? [])
   const [fitViewOnInit, setFitViewOnInit] = useState(true)
-  const [edges, setEdges] = useEdgesState<CanvasEdge>([])
+  const [edges, setEdges] = useEdgesState<CanvasEdge>(videoRecovery?.edges ?? [])
   const [, setPrompt] = useState(starterPrompt)
-  const [projectName, setProjectName] = useState('未命名项目')
-  const [dirty, setDirty] = useState(false)
+  const [projectName, setProjectName] = useState(videoRecovery?.projectName ?? '未命名项目')
+  const [dirty, setDirty] = useState(!!videoRecovery)
   const [isGenerating, setIsGenerating] = useState(false)
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [showSettings, setShowSettings] = useState(false)
   const [settingsTab, setSettingsTab] = useState<ApiSettingsTab>('generation')
   const [martKeyDraft, setMartKeyDraft] = useState<string | null>(null)
+  const [openAIKeyOnly, setOpenAIKeyOnly] = useState(false)
   const [showModelStudio, setShowModelStudio] = useState(false)
   const [sketchSession, setSketchSession] = useState<{ nodeId: string | null; document?: SketchDocument } | null>(null)
   const [elementEditSession, setElementEditSession] = useState<{
@@ -3201,6 +3323,11 @@ export default function App() {
   const [layerSplitSession, setLayerSplitSession] = useState<{ nodeId: string; sourceImageUrl: string } | null>(null)
   const [layerJobProgress, setLayerJobProgress] = useState<Record<string, string>>({})
   const activeLayerRunsRef = useRef(new Map<string, AbortController>())
+  const [videoEditSession, setVideoEditSession] = useState<{
+    nodeId: string; sourceUrl: string; resultUrl?: string; initial?: SeedanceEditRequest; size: string; duration: number
+  } | null>(null)
+  const [videoFinal, setVideoFinal] = useState<{ id: string; job: SeedanceJob } | null>(null)
+  const videoRuns = useRef(new Map<string, AbortController>())
   const [outpaintSession, setOutpaintSession] = useState<OutpaintSession | null>(null)
   const [pendingOutpaints, setPendingOutpaints] = useState(0)
   const refreshOutpaints = useCallback(() => { void pendingOutpaintCount().then(setPendingOutpaints).catch(() => {}) }, [])
@@ -3221,6 +3348,16 @@ export default function App() {
   const [reversePromptTarget, setReversePromptTarget] = useState<ReversePromptTarget | null>(null)
   const [lightDirectionNodeId, setLightDirectionNodeId] = useState<string | null>(null)
   const [showPromptLibrary, setShowPromptLibrary] = useState(false)
+  const [showAssistant, setShowAssistant] = useState(false)
+  const [assistantProjectId, setAssistantProjectId] = useState(() => videoRecovery?.assistantProjectId ?? assistantId())
+  const [assistantProvider, setAssistantProvider] = useState<AssistantProvider>(() => {
+    try { return localStorage.getItem('canvas:sol:provider') === 'apimart' ? 'apimart' : 'openai' }
+    catch { return 'openai' }
+  })
+  function changeAssistantProvider(provider: AssistantProvider) {
+    setAssistantProvider(provider)
+    try { localStorage.setItem('canvas:sol:provider', provider) } catch { /* Session only. */ }
+  }
   const [copiedPromptId, setCopiedPromptId] = useState<string | null>(null)
   const [flowInstance, setFlowInstance] = useState<ReactFlowInstance<WorkflowNode, Edge> | null>(null)
   const [contextMenu, setContextMenu] = useState<CanvasContextMenu | null>(null)
@@ -3229,8 +3366,10 @@ export default function App() {
   const [groupNameDraft, setGroupNameDraft] = useState('')
   const [apiConfig, setApiConfig] = useState<ApiConfig>(() => readStoredApiConfig())
   const falConfig = useFalConfig()
-  const generationApiReady = apiConfig.mode === 'fal' ? falConfigReady(falConfig) : Boolean(apiConfig.apiKey.trim())
-  const [history, setHistory] = useState<GenerationRecord[]>([])
+  const openAIReady = useOpenAIConfigured()
+  const generationApiReady = apiConfig.mode === 'openai' ? openAIReady
+    : apiConfig.mode === 'fal' ? falConfigReady(falConfig) : Boolean(apiConfig.apiKey.trim())
+  const [history, setHistory] = useState<GenerationRecord[]>(videoRecovery?.history ?? [])
   const localMediaCleanup = isLocalCanvas()
   const deleteUnusedAsset = useResultAssetCleanup(nodes, history, mediaClipboard)
   const generationProjectRef = useRef(0)
@@ -3254,8 +3393,9 @@ export default function App() {
   const [openedProjectFileName, setOpenedProjectFileName] = useState('')
   const [, setToast] = useState('已准备好，默认使用本地模拟生成。')
 
-  function openApiSettings(tab?: ApiSettingsTab, forMartFill = false) {
-    setMartKeyDraft(forMartFill && apiConfig.mode !== 'apimart' ? readStoredApiProfile('apimart')?.apiKey ?? '' : null)
+  function openApiSettings(tab?: ApiSettingsTab, provider?: ImageProvider) {
+    setOpenAIKeyOnly(provider === 'openai' && apiConfig.mode !== 'openai')
+    setMartKeyDraft(provider === 'apimart' && apiConfig.mode !== 'apimart' ? readStoredApiProfile('apimart')?.apiKey ?? '' : null)
     if (tab) setSettingsTab(tab)
     setShowSettings(true)
   }
@@ -3318,6 +3458,7 @@ export default function App() {
       const targetsVideoInput = isVideoInputHandle(connection.targetHandle)
 
       if (targetNode?.data.kind === 'video') {
+        if (targetNode.data.seedanceEditNode) return
         const error = videoInputLimitError(targetNode.id, connection.targetHandle, edges, findApiMartVideoModel(targetNode.data.model || apiConfig.videoModel))
         if (error) { setToast(error); return }
       }
@@ -3414,10 +3555,10 @@ export default function App() {
       const remaining = versionsAfterDeletion(versions, index)
       const output = remaining.items[remaining.outputIndex]
       const patch: Partial<WorkflowNodeData> = { outputVersion: output ? remaining.outputIndex + 1 : undefined }
-      const removedMedia: unknown[] = [version.url]
+      const removedMedia: unknown[] = [version.url, version.seedance]
       if (index === versions.outputIndex && output) Object.assign(patch, versionMedia(output), { status: 'done', error: undefined })
       if (!remaining.items.length) {
-        Object.assign(patch, { imageUrl: undefined, videoUrl: undefined, videoDurationSeconds: undefined, error: undefined, status: 'idle' })
+        Object.assign(patch, { imageUrl: undefined, videoUrl: undefined, videoDurationSeconds: undefined, seedance: undefined, seedanceEditNode: undefined, error: undefined, status: 'idle' })
       }
       if (index === versions.outputIndex && output?.url !== version.url) {
         if (node.data.kind === 'outpaint') patch.outpaintCommittedInsets = undefined
@@ -3453,7 +3594,7 @@ export default function App() {
     }
     if (candidates.length) {
       const retained = collectResultAssets([remainingNodes.map(node => node.data), remainingHistory, clipboard,
-        sketchSession, elementEditSession, multiAngleSession, layerSplitSession, upscaleSession], location.origin)
+        sketchSession, elementEditSession, multiAngleSession, layerSplitSession, upscaleSession, videoEditSession, videoFinal], location.origin)
       const shared = new Set([...retained].map(asset => asset.toLowerCase()))
       const unused = candidates.filter(asset => !shared.has(asset.toLowerCase()))
       setVersionDeletion({ ...versionDeletion, pendingAssets: unused, busy: true, message: '正在清理本地素材文件…' })
@@ -3498,6 +3639,10 @@ export default function App() {
     (nodeIds: string[]) => {
       const idsToDelete = collectNodeFamilyIds(nodeIds, nodes)
       if (!idsToDelete.size) return
+      for (const nodeId of idsToDelete) {
+        videoRuns.current.get(nodeId)?.abort()
+        videoRuns.current.delete(nodeId)
+      }
       setOutpaintSession(current => current && (idsToDelete.has(current.ownerId) || idsToDelete.has(current.resultId || '')) ? null : current)
       for (const node of nodes) {
         if (!idsToDelete.has(node.id) || node.data.kind !== 'outpaint') continue
@@ -3665,7 +3810,7 @@ export default function App() {
 
   const handleDeleteKey = useCallback(
     (event: KeyboardEvent) => {
-      if (event.key !== 'Delete' || showSettings || showModelStudio || sketchSession || elementEditSession || multiAngleSession || layerSplitSession || upscaleSession || outpaintSession || reversePromptTarget || groupDialog || resultPreview || versionDeletion || lightDirectionNodeId || isKeyboardControlTarget(event.target)) return
+      if (event.key !== 'Delete' || showSettings || showModelStudio || sketchSession || elementEditSession || multiAngleSession || layerSplitSession || upscaleSession || videoEditSession || videoFinal || outpaintSession || reversePromptTarget || groupDialog || resultPreview || versionDeletion || lightDirectionNodeId || isKeyboardControlTarget(event.target)) return
 
       const selectedNodeIds = nodes.filter((node) => node.selected).map((node) => node.id)
       if (selectedNodeId && !selectedNodeIds.includes(selectedNodeId)) selectedNodeIds.push(selectedNodeId)
@@ -3674,7 +3819,7 @@ export default function App() {
       event.preventDefault()
       deleteNodesByIds(selectedNodeIds)
     },
-    [deleteNodesByIds, elementEditSession, groupDialog, resultPreview, reversePromptTarget, versionDeletion, lightDirectionNodeId, multiAngleSession, layerSplitSession, upscaleSession, outpaintSession, nodes, selectedNodeId, showModelStudio, sketchSession, showSettings],
+    [deleteNodesByIds, elementEditSession, groupDialog, resultPreview, reversePromptTarget, versionDeletion, lightDirectionNodeId, multiAngleSession, layerSplitSession, upscaleSession, videoEditSession, videoFinal, outpaintSession, nodes, selectedNodeId, showModelStudio, sketchSession, showSettings],
   )
 
   useEffect(() => {
@@ -3792,6 +3937,7 @@ export default function App() {
       setEdges((current) => limitVideoInputEdges(current, nodes, nodeId, model))
       updateNodeData(nodeId, {
         model: model.id,
+        seedanceDraft: false,
         videoResolution: model.defaultResolution,
         videoDuration: model.defaultDuration,
         size: videoCanvasSize(model.id, node?.data.size || apiConfig.size),
@@ -3998,6 +4144,9 @@ export default function App() {
 
   useEffect(() => {
     const ids = new Set(nodes.map(node => node.id))
+    for (const [nodeId, controller] of videoRuns.current) {
+      if (!ids.has(nodeId)) { controller.abort(); videoRuns.current.delete(nodeId) }
+    }
     for (const [nodeId, controller] of activeOutpaints.current) {
       if (!ids.has(nodeId)) { controller.abort(); activeOutpaints.current.delete(nodeId) }
     }
@@ -4006,15 +4155,21 @@ export default function App() {
     }
   }, [nodes])
   useEffect(() => {
+    const videos = videoRuns.current
     const outpaints = activeOutpaints.current
     const active = activeLayerRunsRef.current
     return () => {
-      for (const runs of [active, outpaints]) {
+      for (const runs of [active, outpaints, videos]) {
         for (const controller of runs.values()) controller.abort()
         runs.clear()
       }
     }
   }, [])
+
+  function apiMartLayerAccess() {
+    const { endpoint, apiKey } = nodeImageConfig(apiConfig, { kind: 'image', imageProvider: 'apimart' })
+    return { endpoint, apiKey }
+  }
 
   async function finishLayerSplit(nodeId: string, job: LayerSplitJob, sourceImageUrl: string) {
     if (activeLayerRunsRef.current.has(nodeId)) return
@@ -4025,7 +4180,7 @@ export default function App() {
     try {
       const layerDocument = await collectLayerSplit(job, text => {
         setLayerJobProgress(current => ({ ...current, [nodeId]: text }))
-      }, controller.signal, sourceImageUrl)
+      }, controller.signal, sourceImageUrl, job.model === apiMartNanoBanana3Model.id ? apiMartLayerAccess() : undefined)
       const canvas = await renderLayerDocument(layerDocument)
       const imageUrl = await cacheCanvasImage(canvas.toDataURL('image/png'))
       if (controller.signal.aborted) return
@@ -4033,7 +4188,7 @@ export default function App() {
         ...node, data: { ...node.data, layerDocument, imageUrl, status: 'done', error: undefined },
       } : node))
       markDirty()
-      setToast(`已拆分为 ${layerDocument.layers.length} 个透明图层，可打开“图层 / PSD”导出。`)
+      setToast(`已拆分为 ${layerDocument.layers.length} 个图层，可打开“图层 / PSD”导出。`)
     } catch (error) {
       if (controller.signal.aborted) return
       setNodes(current => current.map(node => node.id === nodeId ? {
@@ -4050,18 +4205,15 @@ export default function App() {
     const source = nodes.find(node => node.id === layerSplitSession?.nodeId)
     if (!source) throw new Error('原图已不在画布中，请重新打开。')
     const sourceImageUrl = await cacheCanvasImage(input.imageUrl)
-    const prepared = await prepareNanoLayerInput(input.imageUrl, input.width, input.height)
-    const result = await layerRequest<{ requestId: string }>('submit', {
-      ...input, model: nanoDecompositionModel, imageUrl: prepared.imageUrl, aspectRatio: prepared.aspectRatio,
-    })
-    const job: LayerSplitJob = { requestId: result.requestId, width: input.width, height: input.height, numLayers: input.numLayers,
-      model: nanoDecompositionModel, caption: input.caption, layerDescriptions: input.layerDescriptions, frame: prepared.frame }
+    const mart = input.provider === 'apimart'
+    const job = await submitNanoLayerSplit(input, mart ? apiMartLayerAccess() : undefined)
     const nodeId = id('layer-result')
     const resultNode: WorkflowNode = {
       id: nodeId, type: 'workflow', selected: true,
       position: findImageResultPosition(source, nodes, input, 450),
       data: {
-        kind: 'image', title: '分层结果', model: nanoBanana3Model.id, imageProvider: 'fal', status: 'generating', sourceImageUrl,
+        kind: 'image', title: '分层结果', model: mart ? apiMartNanoBanana3Model.id : nanoBanana3Model.id,
+        imageProvider: input.provider, imageSize: '2K', status: 'generating', sourceImageUrl,
         layerSplitJob: job, sourceWidth: input.width, sourceHeight: input.height, size: `${input.width}x${input.height}`,
         sourceName: source.data.sourceName || source.data.title, createdAt: new Date().toLocaleString('zh-CN'),
       },
@@ -4087,7 +4239,7 @@ export default function App() {
 
   function layerFillOptions(node: WorkflowNode): LayerFillOptions {
     const effective = nodeImageConfig(apiConfig, node.data)
-    const mart = nodeImageConfig(apiConfig, { kind: 'image', imageProvider: 'apimart' })
+    const mart = apiMartLayerAccess()
     const initial = node.data.layerDocument?.lastFill ?? (effective.mode === 'mock'
       ? { provider: 'fal' as const, model: 'gpt-image-2.5-flare' }
       : { provider: effective.mode, model: effective.model })
@@ -4095,9 +4247,10 @@ export default function App() {
       initial,
       services: [
         { value: 'apimart', label: 'API Mart', ready: Boolean(mart.apiKey.trim()), models: referenceEditModels('apimart') },
+        { value: 'openai', label: 'OpenAI', ready: openAIReady, models: referenceEditModels('openai') },
         { value: 'fal', label: 'fal', ready: falConfigReady(falConfig), models: referenceEditModels('fal') },
       ],
-      apiMart: { endpoint: mart.endpoint, apiKey: mart.apiKey },
+      apiMart: mart,
       ratioFor: (width, height) => nearestAspectRatioOption(width, height).value,
     }
   }
@@ -4588,7 +4741,7 @@ export default function App() {
     const imageConfig = node.data.kind === 'image' ? nodeImageConfig(apiConfig, node.data) : apiConfig
     const nodeModels = providerImageModels(imageConfig.mode)
     const imageModel = nodeModels?.find(model => model.id === imageConfig.model)
-    const imageInputLimit = imageConfig.mode === 'fal' && node.data.kind === 'image'
+    const imageInputLimit = (imageConfig.mode === 'openai' || imageConfig.mode === 'fal' || imageConfig.model === apiMartNanoBanana3Model.id) && node.data.kind === 'image'
       ? Math.max(imageModel?.maxReferenceImages ?? 1, ...connectedImageIndexes)
       : videoModel?.maxReferenceImages
     const imageInputSlots = usesOrderedImageSlots
@@ -4635,6 +4788,11 @@ export default function App() {
         onDeleteVersion: isExporting || isProjectSaving ? undefined : askDeleteVersion,
         onUseVersion: useVersionAsOutput,
         onResultVideoDuration: rememberResultVideoDuration,
+        onDraftMode: (id: string, draft: boolean) => updateNodeData(id, { seedanceDraft: draft }),
+        onVideoEdit: openVideoEdit,
+        onVideoFinal: (id: string, job: SeedanceJob) => setVideoFinal({ id, job }),
+        onVideoResume: resumeVideo,
+        onVideoDismiss: dismissVideo,
         onPreviewResult: setResultPreview,
         onCopyResult: (nodeId: string) => void copyNodeResults([nodeId]),
         resultCopied: mediaClipboard?.items.some(item => item.sourceId === node.id && (item.data.videoUrl || item.data.imageUrl) === displayedUrl),
@@ -4834,6 +4992,197 @@ export default function App() {
     }
   }
 
+  async function executeVideoJob(node: WorkflowNode, initial: SeedanceJob, inputs?: SeedanceInputs) {
+    const nodeId = node.id
+    if (videoRuns.current.has(nodeId) || (inputs && node.data.seedancePending)) return
+    const config = apiMartLayerAccess()
+    if (!config.apiKey.trim()) {
+      updateNodeData(nodeId, { status: 'error', error: '请在顶部 API 设置中填写 API Mart 密钥。' })
+      return
+    }
+
+    const project = generationProjectRef.current
+    const controller = new AbortController()
+    videoRuns.current.set(nodeId, controller)
+    const current = () => !controller.signal.aborted && project === generationProjectRef.current
+    let pending = initial
+    updateNodeData(nodeId, { status: 'generating', error: undefined, seedancePending: pending,
+      seedanceProgress: inputs ? '正在准备任务…' : '正在恢复任务…' })
+    try {
+      const result = await runSeedance(config, initial, inputs, controller.signal, accepted => {
+        pending = accepted
+        if (current()) updateNodeData(nodeId, { seedancePending: accepted })
+      }, seedanceProgress => {
+        if (current()) setNodes(items => items.map(item => item.id === nodeId
+          ? { ...item, data: { ...item.data, seedanceProgress } } : item))
+      })
+      if (!current()) return
+      const { job, url } = result
+      const videoDurationSeconds = result.duration ?? job.duration
+      updateNodeData(nodeId, {
+        status: 'done', error: undefined, seedance: job, seedancePending: undefined, seedanceProgress: undefined,
+        videoUrl: url, videoDurationSeconds, generationPrompt: job.prompt,
+        ...(job.edit && { size: job.size, prompt: job.prompt }),
+      })
+      setHistory(records => [{
+        id: nodeId, status: '成功', mediaType: 'video', videoUrl: url, videoDurationSeconds,
+        prompt: job.prompt, size: job.size, model: 'seedance-2.5', createdAt: new Date().toLocaleString('zh-CN'), seedance: job,
+      }, ...includeCurrentResults(records, [node])])
+    } catch (error) {
+      if (!current()) return
+      const message = error instanceof Error ? error.message : '未能获取视频任务'
+      const rejected = error instanceof SeedanceRejected
+      updateNodeData(nodeId, {
+        status: 'error', seedanceProgress: undefined, seedancePending: rejected ? undefined : pending,
+        error: rejected ? message : message + '。可继续查询原任务，请勿重复提交。' + (pending.taskId ? ' 任务 ' + pending.taskId : ''),
+      })
+    } finally {
+      if (videoRuns.current.get(nodeId) === controller) videoRuns.current.delete(nodeId)
+    }
+  }
+
+  function resumeVideo(nodeId: string) {
+    const node = nodes.find(item => item.id === nodeId)
+    if (node?.data.seedancePending) void executeVideoJob(node, node.data.seedancePending)
+  }
+
+  function dismissVideo(nodeId: string) {
+    if (!window.confirm('停止跟踪后，API Mart 已接收的任务仍可能继续运行和计费。确认停止跟踪？')) return
+    const node = nodes.find(item => item.id === nodeId)
+    updateNodeData(nodeId, { status: node?.data.videoUrl ? 'done' : 'idle', seedancePending: undefined, error: undefined })
+  }
+
+  function openVideoEdit(nodeId: string, compare: boolean) {
+    const node = nodes.find(item => item.id === nodeId)
+    if (!node || node.data.status === 'generating' || node.data.seedancePending) return
+    const versions = versionsByNode.get(nodeId)
+    const version = versions?.items[versions.viewedIndex]
+    const job = version ? version.seedance : node.data.seedance
+    const currentUrl = version?.url ?? node.data.videoUrl
+    const sourceUrl = compare ? job?.edit?.sourceUrl : currentUrl
+    if (!sourceUrl) return
+    const player = document.querySelector<HTMLVideoElement>(`.react-flow__node[data-id="${CSS.escape(nodeId)}"] video.node-video`)
+    player?.pause()
+    const { sourceWidth, sourceHeight } = node.data
+    const size = player?.videoWidth && player.videoHeight ? player.videoWidth + 'x' + player.videoHeight
+      : sourceWidth && sourceHeight ? sourceWidth + 'x' + sourceHeight : version?.size ?? node.data.size ?? 'auto'
+    setVideoEditSession({
+      nodeId, sourceUrl, size, duration: version?.videoDurationSeconds ?? node.data.videoDurationSeconds ?? 0,
+      ...(compare && job?.edit && {
+        resultUrl: currentUrl,
+        initial: { edit: job.edit, prompt: job.prompt, referenceImageUrls: job.referenceImageUrls ?? [],
+          resolution: job.resolution, draft: job.draft },
+      }),
+    })
+  }
+
+  function submitVideoEdit(request: SeedanceEditRequest) {
+    const session = videoEditSession
+    if (!session) return
+    const source = nodes.find(node => node.id === session.nodeId)
+    if (!source || videoRuns.current.has(source.id)) return
+    if (!apiMartLayerAccess().apiKey.trim()) {
+      openApiSettings('generation', 'apimart')
+      return
+    }
+    const job: SeedanceJob = {
+      ...request, resolution: request.draft ? '480p' : request.resolution, size: session.size,
+      duration: session.duration, clientRequestId: assistantId(), createdAt: new Date().toISOString(),
+    }
+    const inputs = { prompt: job.prompt, referenceImageUrls: job.referenceImageUrls }
+    setVideoEditSession(null)
+    if (session.initial) {
+      void executeVideoJob(source, job, inputs)
+      return
+    }
+    const origin = getAbsoluteNodePosition(source, nodes)
+    const position = { x: origin.x + getWorkflowNodeSize(source).width + 220, y: origin.y }
+    const output: WorkflowNode = {
+      id: id('video-edit'), type: 'workflow', position, selected: true,
+      data: {
+        kind: 'video', status: 'idle', title: '片段修改', model: 'seedance-2.5', size: job.size,
+        seedanceEditNode: true, seedance: job, prompt: job.prompt, createdAt: new Date().toLocaleString('zh-CN'),
+      },
+    }
+    output.position = findFreeWorkflowNodePosition(position, getWorkflowNodeSize(output), nodes, 'right')
+    setNodes(items => [...items.map(item => item.selected ? { ...item, selected: false } : item), output])
+    setEdges(items => [...items, {
+      id: id('edge'), source: source.id, sourceHandle: 'output', target: output.id, targetHandle: videoInputHandlePrefix + '1',
+    }])
+    setSelectedNodeId(output.id)
+    void executeVideoJob(output, job, inputs)
+    // The new card has no React Flow measurements yet. Frame both cards using
+    // their known bounds so the result doesn't start off the right edge.
+    const bounds = document.querySelector('.flow-shell')?.getBoundingClientRect()
+    if (flowInstance && bounds) {
+      const width = getWorkflowNodeSize(output).width
+      const pixels = parseImageSize(job.size)
+      const height = Math.max(getWorkflowNodeSize(source).height, (width - 24) * pixels.height / pixels.width + 150)
+      const frame = { x: origin.x, y: origin.y - 60, width: output.position.x + width - origin.x, height: height + 120 }
+      const viewport = getViewportForBounds(frame, bounds.width, bounds.height, .12, 1, .18)
+      void flowInstance.setViewport(viewport, { duration: 200 })
+    }
+  }
+
+  function submitVideoFinal(resolution: '1080p' | '4k') {
+    if (!videoFinal?.job.draft || !videoFinal.job.taskId) return
+    const node = nodes.find(item => item.id === videoFinal.id)
+    if (!node) return
+    const { job } = videoFinal
+    setVideoFinal(null)
+    void executeVideoJob(node, {
+      ...job, taskId: undefined, clientRequestId: assistantId(), createdAt: new Date().toISOString(),
+      draftTaskId: job.taskId, draft: false, resolution,
+    }, { prompt: '' })
+  }
+
+  const pendingVideoIds = nodes.flatMap(node => {
+    const job = node.data.seedancePending
+    return job ? [job.clientRequestId + '/' + (job.taskId ?? '')] : []
+  }).join(',')
+  const snapshotVideos = useEffectEvent(() => {
+    if (!pendingVideoIds) {
+      try { sessionStorage.removeItem(videoRecoveryKey) } catch { /* unavailable */ }
+      return
+    }
+    const project = {
+      version: 3, assistantProjectId, projectName, nodes: nodes.map(cleanNode), edges: edges.map(cleanEdge), history,
+    }
+    try {
+      sessionStorage.setItem(videoRecoveryKey, JSON.stringify(project))
+    } catch {
+      // Older projects sometimes embed large data URLs. Prioritize retaining the paid tasks.
+      const pending = project.nodes.filter(node => node.data.seedancePending)
+      const ids = new Set(pending.map(node => node.id))
+      const compact = pending.map(node => ({
+        ...node, parentId: undefined, extent: undefined, position: getAbsoluteNodePosition(node, nodes),
+      }))
+      try {
+        sessionStorage.setItem(videoRecoveryKey, JSON.stringify({
+          ...project, nodes: compact, edges: [], history: history.filter(item => ids.has(item.id)),
+        }))
+      } catch {
+        try { sessionStorage.removeItem(videoRecoveryKey) } catch { /* unavailable */ }
+      }
+    }
+  })
+  useEffect(() => {
+    snapshotVideos()
+    if (!pendingVideoIds) return
+    const save = () => snapshotVideos()
+    window.addEventListener('pagehide', save)
+    return () => window.removeEventListener('pagehide', save)
+  }, [pendingVideoIds])
+
+  // Resume only this tab's own interrupted requests. Imported projects offer
+  // a manual lookup so that opening a file never starts a network request here.
+  const restoreVideoQueries = useEffectEvent(() => {
+    for (const node of videoRecovery?.nodes ?? []) {
+      if (node.data.seedancePending) resumeVideo(node.id)
+    }
+  })
+  useEffect(() => { restoreVideoQueries() }, [])
+
   async function generateVideoInNode(nodeId: string) {
     const project = generationProjectRef.current
     const node = nodes.find((item) => item.id === nodeId)
@@ -4951,6 +5300,19 @@ export default function App() {
       setToast(message)
       return
     }
+    const orderedPrompt = isHappyWan ? compiledPrompt : promptWithReferenceVideoOrder(
+      promptWithReferenceImageOrder(compiledPrompt, referenceImageUrls.length), referenceVideoUrls.length,
+    )
+    if (videoModel.id === 'seedance-2.5') {
+      if (node.data.seedancePending || node.data.seedanceEditNode) return
+      const draft = !!node.data.seedanceDraft
+      await executeVideoJob(node, {
+        clientRequestId: assistantId(), createdAt: new Date().toISOString(), draft,
+        resolution: draft ? '480p' : videoResolution as SeedanceResolution,
+        prompt: trimmed, size: outputSize, duration: videoDuration,
+      }, { prompt: orderedPrompt, referenceImageUrls, referenceVideoUrls })
+      return
+    }
     const configForNode = {
       ...apiConfig,
       videoModel: videoModel.id,
@@ -4971,14 +5333,10 @@ export default function App() {
     })
 
     try {
-      const orderedPrompt = isHappyWan ? compiledPrompt : promptWithReferenceVideoOrder(
-        promptWithReferenceImageOrder(compiledPrompt, referenceImageUrls.length),
-        referenceVideoUrls.length,
-      )
       const videoUrl = await requestGeneratedVideo(orderedPrompt, configForNode, referenceImageUrls, referenceVideoUrls)
       if (project !== generationProjectRef.current) return
       updateNodeData(nodeId, {
-        videoUrl,
+        videoUrl, seedance: undefined,
         status: 'done',
         error: undefined,
         model: videoModel.id,
@@ -5065,12 +5423,12 @@ export default function App() {
         const operation = validOperations[index]
         setToast(`正在处理 ${operation.label}（${index + 1}/${validOperations.length}）…`)
         const referenceImageUrl = await imageAsDataUrl(workingImageUrl)
-        if (configForNode.mode === 'fal' && configForNode.model === nanoBanana3Model.id) {
+        if (configForNode.mode === 'openai' || (configForNode.mode === 'fal' && configForNode.model === nanoBanana3Model.id)) {
           const edited = await editMaskedElement(referenceImageUrl, await imageAsDataUrl(operation.maskUrl),
             async (imageUrl, maskUrl, size, transparent) => {
               const generated = await requestGeneratedImage(operation.prompt.trim(), { ...configForNode, size }, [imageUrl], maskUrl, transparent)
               return imageAsDataUrl(generated)
-            })
+            }, { provider: configForNode.mode, model: configForNode.model })
           workingImageUrl = await cacheCanvasImage(edited).catch(() => edited)
           continue
         }
@@ -5136,7 +5494,8 @@ export default function App() {
     setElementEditSession(session => {
       if (!session) return session
       const models = referenceEditModels(value)
-      const modelId = models.find(model => model.id === session.modelId)?.id ?? models[0]?.id ?? ''
+      const selected = imageModelForProvider(session.modelId, value)
+      const modelId = models.find(model => model.id === selected)?.id ?? models[0]?.id ?? ''
       return { ...session, provider: value, modelId }
     })
   }
@@ -5151,6 +5510,7 @@ export default function App() {
     const config = nodeImageConfig(provider === 'mock' ? defaultApiConfig : apiConfig, {
       kind: 'image', imageProvider: imageProviderForMode(provider), model: modelId, imageSize: sourceNode.data.imageSize,
     })
+    if (provider === 'openai' && !openAIReady) throw new Error('请先在顶部 API 设置中填写 OpenAI API Key。')
     if (provider === 'apimart' && !config.apiKey.trim()) throw new Error('请先在顶部 API 设置中填写 API Mart Key。')
     if (provider === 'fal' && !falConfigReady(falConfig)) throw new Error('请先在顶部 API 设置的 fal 专项服务中配置可用密钥。')
 
@@ -5433,9 +5793,9 @@ export default function App() {
       const sameSource = url === saved?.sourceImageUrl && source.width === saved.sourceWidth && source.height === saved.sourceHeight
       const savedInsets = url === saved?.sourceImageUrl ? restoreInsets(saved.outpaintInsets, { width: saved.sourceWidth || 0, height: saved.sourceHeight || 0 }, source) : undefined
       const storedProvider = saved?.outpaintProvider
-      const provider = storedProvider && (storedProvider === apiConfig.mode || storedProvider === 'apimart' || storedProvider === 'fal')
+      const provider = storedProvider && (storedProvider === apiConfig.mode || storedProvider === 'apimart' || storedProvider === 'fal' || storedProvider === 'openai')
         ? storedProvider : (owner?.data.imageProvider || apiConfig.mode)
-      const native = provider === 'apimart' || provider === 'fal'
+      const native = provider !== 'mock'
       const initial: OutpaintSettings = {
         provider, model: native ? (saved?.model === 'gpt-image-2.6-sunburst' ? saved.model : flareModel) : apiConfig.model,
         insets: savedInsets || defaultOutpaintInsets(source.width, source.height),
@@ -5450,7 +5810,7 @@ export default function App() {
   }
 
   function outpaintConfig(provider: OutpaintProvider, model: string) {
-    return provider === 'apimart' || provider === 'fal'
+    return provider !== 'mock'
       ? nodeImageConfig(apiConfig, { kind: 'image', imageProvider: provider, model })
       : defaultApiConfig
   }
@@ -5464,7 +5824,8 @@ export default function App() {
     const config = outpaintConfig(settings.provider, settings.model)
     if (settings.provider !== config.mode) return '生成服务已切换，请重新打开扩图。'
     if (config.mode === 'fal' && !falConfigReady(falConfig)) return '请先在顶部 API 设置的 fal 专项服务中配置密钥。'
-    if (config.mode !== 'mock' && config.mode !== 'fal' && !config.apiKey.trim()) return '请先在顶部 API 设置中配置所选服务的密钥。'
+    if (config.mode === 'openai' && !openAIReady) return '请先在顶部 API 设置中填写 OpenAI API Key。'
+    if (config.mode === 'apimart' && !config.apiKey.trim()) return '请先在顶部 API 设置中配置所选服务的密钥。'
     const invalid = geometryError(session.source, settings.insets)
     if (invalid) return invalid
     if (settings.side && (!session.previous || session.previous.url !== existing?.data.imageUrl)) return '当前输出版本已变更，请重新打开扩图。'
@@ -5550,6 +5911,12 @@ export default function App() {
             signal.throwIfAborted()
           }
           generatedUrl = receipt.imageUrl
+        } else if (provider === 'openai') {
+          generatedUrl = await requestOpenAIImage({
+            model: workConfig.model, prompt, size: workConfig.size, imageSize: workConfig.imageSize,
+            workSize: { width: frame.width, height: frame.height }, referenceImageUrls: [inputs.referenceImageUrl],
+            maskUrl: inputs.maskUrl, background: 'opaque',
+          }, signal)
         } else {
           generatedUrl = await requestGeneratedImage(prompt, workConfig, [inputs.referenceImageUrl], inputs.maskUrl)
         }
@@ -5838,9 +6205,9 @@ export default function App() {
     try {
       setToast(targetHandle ? '正在保存项目包...' : '正在整理项目，请选择保存文件夹...')
       sessionId = await startProjectPackage()
-      const project = await buildPackageProject(sessionId, projectName, nodes, edges, history)
+      const project = await buildPackageProject(sessionId, projectName, nodes, edges, history, assistantProjectId)
       const packageName = projectPackageFileName(projectName)
-      const downloadQuery = targetHandle ? '&download=inline' : ''
+      const downloadQuery = targetHandle || import.meta.env.PROD ? '&download=inline' : ''
       const response = await fetch(
         `/api/projects/package/finish?sessionId=${encodeURIComponent(sessionId)}&filename=${encodeURIComponent(packageName)}${downloadQuery}`,
         {
@@ -5894,10 +6261,12 @@ export default function App() {
     try {
       setToast('正在整理项目图片...')
       sessionId = await startProjectPackage()
-      const project = await buildPackageProject(sessionId, projectName, nodes, edges, history)
+      const project = await buildPackageProject(sessionId, projectName, nodes, edges, history, assistantProjectId)
       const packageName = projectPackageFileName(projectName)
+      // The browser receives the ZIP via fetch and starts the download from the completed blob.
+      const downloadQuery = import.meta.env.PROD ? '&download=inline' : ''
       const response = await fetch(
-        `/api/projects/package/finish?sessionId=${encodeURIComponent(sessionId)}&filename=${encodeURIComponent(packageName)}`,
+        `/api/projects/package/finish?sessionId=${encodeURIComponent(sessionId)}&filename=${encodeURIComponent(packageName)}${downloadQuery}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json;charset=utf-8' },
@@ -5930,9 +6299,15 @@ export default function App() {
       await saveModel3DScenes(project.model3DScenes)
     }
     setProjectName(project.projectName)
+    setAssistantProjectId(project.assistantProjectId ?? assistantId())
+    setShowAssistant(false)
     closeContextMenu()
     pendingInputAnchors.current.clear()
     generationProjectRef.current++
+    for (const controller of videoRuns.current.values()) controller.abort()
+    videoRuns.current.clear()
+    setVideoEditSession(null)
+    setVideoFinal(null)
     setIsGenerating(false)
     for (const controller of activeUpscaleRunsRef.current.values()) controller.abort()
     activeUpscaleRunsRef.current.clear()
@@ -6106,7 +6481,7 @@ export default function App() {
     const ignoreClipboardEvent = (event: ClipboardEvent) => {
       const target = event.target instanceof Element ? event.target : null
       return event.defaultPrevented || Boolean(target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) ||
-        Boolean(showSettings || showModelStudio || sketchSession || elementEditSession || multiAngleSession || layerSplitSession || upscaleSession || outpaintSession || reversePromptTarget || resultPreview || versionDeletion || groupDialog || lightDirectionNodeId)
+        Boolean(showSettings || showModelStudio || sketchSession || elementEditSession || multiAngleSession || layerSplitSession || upscaleSession || videoEditSession || videoFinal || outpaintSession || reversePromptTarget || resultPreview || versionDeletion || groupDialog || lightDirectionNodeId)
     }
     const handleCopyMedia = (event: ClipboardEvent) => {
       if (ignoreClipboardEvent(event) || window.getSelection()?.toString()) return
@@ -6194,6 +6569,8 @@ export default function App() {
     multiAngleSession,
     layerSplitSession,
     upscaleSession,
+    videoEditSession,
+    videoFinal,
     outpaintSession,
     reversePromptTarget,
     nodes.length,
@@ -6487,7 +6864,98 @@ export default function App() {
   const reverseVersion = reversePromptTarget?.versionIndex !== undefined
     ? versionsByNode.get(reversePromptTarget.nodeId)?.items[reversePromptTarget.versionIndex] : undefined
   const reverseConfig = reversePromptTarget ? (apiConfig.mode === 'apimart' ? apiConfig : readStoredApiProfile('apimart')) : null
+  const assistantData = showAssistant ? assistantCanvas(nodesWithActions, selectedNodeId) : undefined
+  const assistantMartKey = showAssistant || showSettings ? apiMartLayerAccess().apiKey.trim() : ''
+
+  function useAssistantPrompt(text: string, plan: AssistantPlan, create: boolean) {
+    const original = nodes.find(node => node.id === plan.targetId)
+    const currentTarget = assistantData?.target
+    const source = plan.targetId ? original : nodes.find(node => node.id === currentTarget?.id)
+    function bind(options: PromptMentionOption[]) {
+      const { prompt, mentions } = assistantPrompt(text, plan, options)
+      return { prompt, bindings: mentions.map(item => ({
+        ...item, label: options.find(option => option.nodeId === item.nodeId)!.label,
+      })) }
+    }
+
+    if (!create) {
+      if (!source || source.id !== currentTarget?.id) throw new Error('请先选中对应的生成框。')
+      if (source.data.status === 'generating') throw new Error('当前节点正在生成，请稍后应用。')
+      const { prompt, bindings } = bind(promptMentionOptionsForNode(source.id, nodes, edges))
+      const previous = { prompt: source.data.prompt, generationPrompt: source.data.generationPrompt, promptMentions: source.data.promptMentions }
+      changeNodePrompt(source.id, prompt, bindings)
+      return { message: '已更新提示词，尚未运行。', undo: () => {
+        const live = flowInstance?.getNode(source.id)
+        if (!live || live.data.prompt !== prompt || live.data.status === 'generating') throw new Error('节点已改变，未覆盖现有内容。')
+        updateNodeData(source.id, previous)
+      } }
+    }
+
+    const kind = plan.kind
+    const config = nodeImageConfig(apiConfig, original?.data)
+    const video = findApiMartVideoModel(original?.data.model || apiConfig.videoModel)
+    const imageLimit = kind === 'video' ? video.maxReferenceImages
+      : providerImageModels(config.mode)?.find(option => option.id === config.model)?.maxReferenceImages ?? 16
+    const count = plan.inputs.filter(item => item.kind === 'image').length
+    if (count > imageLimit) throw new Error(`所选模型最多可连接 ${imageLimit} 张参考图。`)
+    if (plan.inputs.length - count > (kind === 'video' ? video.maxReferenceVideos : 0)) throw new Error('参考视频超过当前模型的上限。')
+    const newId = id(kind)
+    const slots = { image: 0, video: 0 }
+    const refs: CanvasEdge[] = plan.inputs.map(input => {
+      const from = nodes.find(node => node.id === input.nodeId)
+      if (!from || !(input.kind === 'image' ? from.data.imageUrl : from.data.videoUrl)) {
+        throw new Error(`${input.token} 已失效，请重新引用图片。`)
+      }
+      const versions = versionsByNode.get(input.nodeId)
+      if (input.version && versions && versions.outputIndex + 1 !== input.version) {
+        throw new Error(`请先在 ${input.token} 中将版本 ${input.version} 设为当前输出。`)
+      }
+      return { id: id('edge'), source: input.nodeId, sourceHandle: 'output', target: newId,
+        targetHandle: (input.kind === 'image' ? imageInputHandlePrefix : videoInputHandlePrefix) + (++slots[input.kind]) }
+    })
+    const anchor = source ?? nodes.find(node => node.id === refs[0]?.source)
+    const size = original?.data.size || anchor?.data.size || apiConfig.size || defaultApiConfig.size
+    const node: WorkflowNode = {
+      id: newId, type: 'workflow', selected: true, position: { x: 0, y: 0 },
+      data: {
+        kind, title: kind === 'image' ? 'AI 生成图像' : 'AI 视频生成', status: 'idle', size,
+        ...(kind === 'image' ? {
+          imageProvider: imageProviderForMode(config.mode), model: config.model, imageSize: config.imageSize,
+          transparentBackground: original?.data.transparentBackground,
+          followReferenceSize: Boolean(count && original?.data.followReferenceSize),
+          lightDirection: { ...(original?.data.lightDirection ?? defaultLightDirection) },
+        } : {
+          model: video.id, size: videoCanvasSize(video.id, size),
+          videoResolution: original?.data.videoResolution || video.defaultResolution,
+          videoDuration: original?.data.videoDuration || video.defaultDuration,
+        }),
+        createdAt: new Date().toLocaleString('zh-CN'),
+      },
+    }
+    const { prompt, bindings } = bind(promptMentionOptionsForNode(newId, [...nodes, node], refs))
+    Object.assign(node.data, { prompt, generationPrompt: prompt, promptMentions: bindings })
+    const bounds = document.querySelector('.flow-shell')?.getBoundingClientRect()
+    const center = flowInstance && bounds && flowInstance.screenToFlowPosition({ x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2 })
+    node.position = anchor ? findImageResultPosition(anchor, nodes, parseImageSize(size), getWorkflowNodeSize(node).height, 0, 220)
+      : findFreeWorkflowNodePosition({ x: (center?.x ?? 480) - 165, y: (center?.y ?? 320) - 275 }, getWorkflowNodeSize(node), nodes)
+    setNodes(current => [...current.map(item => item.selected ? { ...item, selected: false } : item), node])
+    setEdges(current => [...current, ...refs])
+    setSelectedNodeId(node.id)
+    markDirty()
+    return { message: `已新建${kind === 'video' ? '视频' : '图像'}生成框${refs.length ? '并连接 ' + refs.length + ' 个素材' : ''}，尚未运行。` }
+  }
+
   const reverseProject = generationProjectRef.current
+  const generationFields = showSettings && <>
+    <div className="field">
+      <span>模式</span>
+      <ApiModeSelect value={apiConfig.mode} onChange={mode => updateApiConfig({ mode })} />
+    </div>
+    <label className="field">
+      <span>尺寸</span>
+      <input value={apiConfig.size} onChange={event => updateApiConfig({ size: event.target.value })} />
+    </label>
+  </>
 
   function saveReversePrompt(text: string) {
     if (!reversePromptTarget || !reverseNode || reverseProject !== generationProjectRef.current) return
@@ -6724,6 +7192,20 @@ export default function App() {
           )}
           <div className="canvas-side-tools" role="group" aria-label="画布工具">
             <span className="canvas-tool-trigger">
+              <button type="button" className="prompt-library-toggle" aria-expanded={showAssistant} aria-controls="canvas-assistant"
+                title="打开 AI 创作助手" onClick={() => {
+                  setShowPromptLibrary(false)
+                  setShowAssistant(current => !current)
+                }}>
+                <svg aria-hidden="true" width="15" height="15" viewBox="0 0 30 30" fill="none"
+                  stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M15 3C7.6 3 2 7.7 2 14c0 3.1 1.3 5.7 3.7 7.7L4.2 27l6-2.8c1.5.5 3.1.8 4.8.8 7.4 0 13-4.7 13-11S22.4 3 15 3Z" />
+                  <path d="M7 14v.2M11 11v6M15 9v10M19 11v6M23 14v.2" strokeWidth="2.3" />
+                </svg>
+                AI 助手
+              </button>
+            </span>
+            <span className="canvas-tool-trigger">
               <button
                 type="button"
                 className="prompt-library-toggle"
@@ -6803,6 +7285,12 @@ export default function App() {
             </span>
           </div>
         </div>
+        {assistantData && <Suspense fallback={null}>
+          <CanvasAssistant key={assistantProjectId} canvas={assistantData} project={assistantProjectId}
+            provider={assistantProvider} ready={assistantProvider === 'openai' ? openAIReady : Boolean(assistantMartKey)}
+            martKey={assistantProvider === 'apimart' ? assistantMartKey : ''} skills={assistantSkills}
+            onSettings={() => openApiSettings('assistant')} onClose={() => setShowAssistant(false)} onUse={useAssistantPrompt} />
+        </Suspense>}
       </section>
 
       {resultPreview && (
@@ -6930,6 +7418,12 @@ export default function App() {
         </div>
       )}
 
+      {videoFinal && <SeedanceFinalDialog job={videoFinal.job} onRun={submitVideoFinal} onClose={() => setVideoFinal(null)} />}
+      {videoEditSession && <Suspense fallback={<div className="modal-backdrop" role="status">正在加载片段编辑器…</div>}>
+        <VideoEditStudio key={videoEditSession.sourceUrl} sourceUrl={videoEditSession.sourceUrl}
+          resultUrl={videoEditSession.resultUrl} initial={videoEditSession.initial}
+          onClose={() => setVideoEditSession(null)} onRun={submitVideoEdit} />
+      </Suspense>}
       {outpaintSession && <OutpaintStudio key={outpaintSession.ownerId} session={outpaintSession} currentMode={apiConfig.mode} currentModel={apiConfig.model}
         onClose={() => setOutpaintSession(null)} onRun={runOutpaintFromStudio}/>}
       {elementEditSession && elementEditNode && (
@@ -6994,7 +7488,7 @@ export default function App() {
             onSave={saveLayerSplit}
             onExtract={extractLayerToCanvas}
             onClose={() => setLayerSplitSession(null)}
-            onOpenApiSettings={provider => provider === 'apimart' ? openApiSettings('generation', true) : openApiSettings('fal')}
+            onOpenApiSettings={provider => openApiSettings(provider === 'fal' ? 'fal' : 'generation', provider)}
           />
         </Suspense>
       )}
@@ -7030,7 +7524,9 @@ export default function App() {
 
       {showSettings && (
         <ApiSettingsDialog tab={settingsTab} onTabChange={setSettingsTab} onClose={() => setShowSettings(false)}>
-          {settingsTab === 'fal' ? <FalSettings onSaved={() => setShowSettings(false)} /> : martKeyDraft !== null ? (
+          {settingsTab === 'assistant' ? <AssistantSettings provider={assistantProvider} onProviderChange={changeAssistantProvider}
+            openAIReady={openAIReady} martReady={Boolean(assistantMartKey)} onConfigure={provider => openApiSettings('generation', provider)}
+            onClose={() => setShowSettings(false)} /> : settingsTab === 'fal' ? <FalSettings onSaved={() => setShowSettings(false)} /> : martKeyDraft !== null ? (
             <form onSubmit={event => {
               event.preventDefault()
               const config = normalizeApiConfig('apimart', { ...readStoredApiProfile('apimart'), apiKey: martKeyDraft.trim() })
@@ -7043,12 +7539,13 @@ export default function App() {
               </label></div>
               <div className="modal-foot"><p>密钥保存在当前浏览器，供 API Mart 节点和编辑工具共用。</p><button type="submit">保存并返回</button></div>
             </form>
+          ) : openAIKeyOnly || apiConfig.mode === 'openai' ? (
+            <OpenAISettings configured={openAIReady} onClose={() => setShowSettings(false)}>
+              {!openAIKeyOnly && generationFields}
+            </OpenAISettings>
           ) : <>
             <div className="settings-grid">
-              <div className="field">
-                <span>模式</span>
-                <ApiModeSelect value={apiConfig.mode} onChange={(mode) => updateApiConfig({ mode })} />
-              </div>
+              {generationFields}
               {apiConfig.mode === 'fal' && <div className="field wide"><FalServiceStatus onOpenSettings={() => setSettingsTab('fal')} /></div>}
               {apiConfig.mode === 'apimart' && (
                 <label className="field wide">
@@ -7061,10 +7558,6 @@ export default function App() {
                   />
                 </label>
               )}
-              <label className="field">
-                <span>尺寸</span>
-                <input value={apiConfig.size} onChange={(event) => updateApiConfig({ size: event.target.value })} />
-              </label>
             </div>
 
             <div className="modal-foot">

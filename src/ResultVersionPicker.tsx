@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, Trash2, Video } from 'lucide-react'
+import { seedanceLabel, seedancePreviewUrl } from './seedance'
 import GenerationSelect from './GenerationSelect'
 import type { NodeResultVersions } from './resultVersions'
 
@@ -23,7 +24,10 @@ function VideoThumbnail({ url, duration }: { url: string; duration?: number }) {
     <span className="version-thumbnail video" ref={frame}>
       <Video size={15} aria-hidden="true" />
       {visible && <video
-        src={url} muted playsInline preload="metadata" aria-hidden="true" tabIndex={-1}
+        src={url} onError={({ currentTarget }) => {
+          const fallback = seedancePreviewUrl(url)
+          if (fallback && currentTarget.getAttribute('src') !== fallback) currentTarget.src = fallback
+        }} muted playsInline preload="metadata" aria-hidden="true" tabIndex={-1}
         onLoadedMetadata={({ currentTarget: video }) => {
           if (Number.isFinite(video.duration) && video.duration > 0) {
             setSeconds(video.duration)
@@ -54,8 +58,8 @@ export default function ResultVersionPicker({ versions, disabled, onView, onCopy
       {item.type === 'video'
         ? <VideoThumbnail key={item.url} url={item.url} duration={item.videoDurationSeconds} />
         : <img className="version-thumbnail" src={item.url} alt="" loading="lazy" draggable={false} />}
-      <span className="version-details">
-        <strong>版本 {index + 1}</strong>
+      <span className={item.seedance ? 'version-details seedance-version' : 'version-details'}>
+        <strong>版本 {index + 1}{item.seedance && ' · ' + seedanceLabel(item.seedance)}</strong>
         {item.createdAt && <small>{item.createdAt}</small>}
       </span>
       {index === outputIndex && <span className="version-output-label">当前输出</span>}

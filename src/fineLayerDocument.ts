@@ -1,4 +1,5 @@
 import { loadLayerImage, validateLayerDocument, type LayerDocument, type RasterLayer } from './layerDocument.ts'
+import { layerFrame, identityTransform } from './layerLayout.ts'
 import { fillFrame, usesNativeFillMask, type FillFrame, type FillProvider, type FillSelection } from './layerFill.ts'
 import { nanoBanana3Model, nearestFalAspectRatio } from './falImageModels.ts'
 
@@ -81,6 +82,12 @@ export async function prepareFillInputs(source: { url: string; width: number; he
   let imageUrl = source.url, maskImage = binary
   const native = usesNativeFillMask(choice.provider, choice.model)
   const autoSize = choice.provider === 'fal' && native && choice.model !== nanoBanana3Model.id
+  if (choice.provider === 'openai') {
+    // Preserve arbitrary source proportions. Add padding only outside the Image API's 3:1 limit.
+    const scale = Math.min(1, 3840 / Math.max(width, height))
+    const w = Math.round(width * scale), h = Math.round(height * scale)
+    ratio = Math.max(w, Math.ceil(h / 3)) + ':' + Math.max(h, Math.ceil(w / 3))
+  }
   const frame = autoSize ? undefined : fillFrame(width, height, ratio)
   if (frame && (frame.width !== width || frame.height !== height)) {
     const photo = layerCanvas(frame.width, frame.height)
@@ -94,7 +101,7 @@ export async function prepareFillInputs(source: { url: string; width: number; he
     maskCtx.drawImage(binary, frame.x, frame.y, frame.contentWidth, frame.contentHeight)
   }
   const originalMaskUrl = binary.toDataURL('image/png')
-  if (native && choice.provider === 'apimart') {
+  if (native && choice.provider !== 'fal') {
     const ctx = maskImage.getContext('2d')!, pixels = canvasPixels(maskImage)
     for (let i = 0; i < pixels.data.length; i += 4) pixels.data[i + 3] = 255 - pixels.data[i]
     ctx.putImageData(pixels, 0, 0)
@@ -132,9 +139,10 @@ async function generatedCanvas(url: string, width: number, height: number, frame
   } else ctx.drawImage(image, 0, 0, width, height)
   return canvas
 }
-// fal requires a binary mask. Keep the original feathered alpha for the final composite.
+// Convert the binary selection to the provider's mask. Keep the feathered alpha for the final composite.
 export async function editMaskedElement(sourceUrl: string, selectionUrl: string,
-  generate: (imageUrl: string, maskUrl: string, ratio: string, transparent: boolean) => Promise<string>) {
+  generate: (imageUrl: string, maskUrl: string, ratio: string, transparent: boolean) => Promise<string>,
+  choice: FillSelection = { provider: 'fal', model: nanoBanana3Model.id }) {
   const [sourceImage, selection] = await Promise.all([loadLayerImage(sourceUrl), loadLayerImage(selectionUrl)])
   const width = sourceImage.naturalWidth, height = sourceImage.naturalHeight
   const canvas = layerCanvas(width, height), ctx = canvas.getContext('2d')!
@@ -147,7 +155,7 @@ export async function editMaskedElement(sourceUrl: string, selectionUrl: string,
   ctx.clearRect(0, 0, width, height)
   ctx.drawImage(sourceImage, 0, 0)
   const input = await prepareFillInputs({ url: canvas.toDataURL('image/png'), width, height }, binary,
-    { provider: 'fal', model: nanoBanana3Model.id }, nearestFalAspectRatio(width, height, nanoBanana3Model.ratios))
+    choice, nearestFalAspectRatio(width, height, nanoBanana3Model.ratios))
   const resultUrl = await generate(input.imageUrl, input.maskUrl, input.size, hasTransparentPixels(canvas))
   const patch = await generatedCanvas(resultUrl, width, height, input.frame)
   const patchCtx = patch.getContext('2d')!
@@ -186,7 +194,8 @@ export async function rasterLayerCanvas(doc: LayerDocument, layerId: string) {
   const layer = doc.layers.find(item => item.id === layerId)
   if (!layer) throw new Error('图层已不存在。')
   const canvas = layerCanvas(doc.width, doc.height)
-  canvas.getContext('2d')!.drawImage(await loadLayerImage(layer.imageUrl), layer.x, layer.y, layer.width, layer.height)
+  const frame = layerFrame(layer)
+  canvas.getContext('2d')!.drawImage(await loadLayerImage(layer.imageUrl), frame.x, frame.y, frame.width, frame.height)
   return canvas
 }
 export async function patchRasterLayer(doc: LayerDocument, layerId: string, maskUrl: string, generatedUrl: string, frame?: FillFrame): Promise<LayerDocument> {
@@ -197,12 +206,18 @@ export async function patchRasterLayer(doc: LayerDocument, layerId: string, mask
   // Copy only selected pixels, regardless of what the model changed elsewhere.
   for (let i = 0; i < mask.length; i++) if (mask[i]) for (let c = 0; c < 4; c++) pixels.data[i * 4 + c] = generated[i * 4 + c]
   ctx.putImageData(pixels, 0, 0)
-  return { ...doc, fillUndo: { ...doc.layers.find(layer => layer.id === layerId)! }, layers: doc.layers.map(layer => layer.id === layerId ? { ...layer, imageUrl: canvas.toDataURL('image/png'), x: 0, y: 0, width: doc.width, height: doc.height } : layer) }
+  return { ...doc, fillUndo: { ...doc.layers.find(layer => layer.id === layerId)! }, layers: doc.layers.map(layer => layer.id === layerId ? { ...layer, imageUrl: canvas.toDataURL('image/png'), transform: undefined, x: 0, y: 0, width: doc.width, height: doc.height } : layer) }
 }
 export function undoLayerFill(doc: LayerDocument): LayerDocument {
   const previous = doc.fillUndo
   if (!previous) return doc
-  return { ...doc, fillUndo: undefined, layers: doc.layers.map(layer => layer.id === previous.id ? { ...layer, imageUrl: previous.imageUrl, x: previous.x, y: previous.y, width: previous.width, height: previous.height } : layer) }
+  return { ...doc, fillUndo: undefined, layers: doc.layers.map(layer => {
+    if (layer.id !== previous.id) return layer
+    const before = previous.transform ?? identityTransform
+    const after = layer.transform
+    const transform = after ? { scale: before.scale * after.scale, x: before.x * after.scale + after.x, y: before.y * after.scale + after.y } : previous.transform
+    return { ...layer, imageUrl: previous.imageUrl, x: previous.x, y: previous.y, width: previous.width, height: previous.height, transform }
+  }) }
 }
 
 // Used by project packaging; no task credentials are stored in drafts.

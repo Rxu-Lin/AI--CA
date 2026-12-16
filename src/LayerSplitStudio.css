@@ -26,6 +26,40 @@
 .layer-split-caption { display: flex; justify-content: space-between; gap: 12px; color: #828282; font-size: 10px; }
 .layer-split-caption span:first-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .layer-split-caption span:last-child { flex-shrink: 0; }
+.layer-layout-stage { position: absolute; inset: 0; display: grid; place-items: center; overflow: hidden; touch-action: none; user-select: none; outline: none; }
+.layer-layout-stage[hidden] { display: none; }
+.layer-layout-stage:focus-visible { box-shadow: inset 0 0 0 1px #aaa7; }
+.layer-layout-scene { position: relative; pointer-events: none; }
+.layer-layout-plane { position: absolute; inset: 0; transform-origin: center; transition: transform 360ms cubic-bezier(.22,.72,.25,1); }
+.layer-split-workspace:has(.layer-layout-depth :active) .layer-layout-plane { transition: none; }
+.layer-layout-paper, .layer-layout-clip { position: absolute; inset: 0; overflow: hidden; }
+.layer-layout-paper { background: repeating-conic-gradient(#282828 0% 25%, #202020 0% 50%) 50% / 16px 16px; box-shadow: 0 8px 24px #0004; }
+.layer-layout-clip img { position: absolute; max-width: none; max-height: none; object-fit: fill; pointer-events: none; }
+.layer-layout-selection { position: absolute; box-sizing: border-box; outline: 1px solid #f3f3f3; box-shadow: 0 0 0 2px #171717a6; }
+.layer-layout-selection[data-locked=true] { outline: 1px dashed #ddd; box-shadow: none; }
+.layer-layout-measure { position: absolute; left: 0; bottom: calc(100% + 5px); padding: 2px 5px; border-radius: 4px; background: #171717eb; color: #eee; font: 10px/1.5 ui-monospace, monospace; white-space: nowrap; }
+.layer-layout-selection [data-corner] { box-sizing: border-box; position: absolute; width: 18px; height: 18px; pointer-events: auto; display: grid; place-items: center; transform: translate(-50%, -50%); }
+.layer-layout-selection [data-corner]::after { content: ''; width: 7px; height: 7px; box-sizing: border-box; background: #fff; border: 1px solid #303030; border-radius: 1px; }
+.layer-layout-selection [data-corner=nw] { left: 0; top: 0; cursor: nwse-resize; }
+.layer-layout-selection [data-corner=ne] { left: 100%; top: 0; cursor: nesw-resize; }
+.layer-layout-selection [data-corner=sw] { left: 0; top: 100%; cursor: nesw-resize; }
+.layer-layout-selection [data-corner=se] { left: 100%; top: 100%; cursor: nwse-resize; }
+.layer-layout-guide { position: absolute; pointer-events: none; }
+.layer-layout-guide.vertical { top: 0; bottom: 0; left: 50%; border-left: 1px dashed #fafafa; filter: drop-shadow(1px 0 1px #222); }
+.layer-layout-guide.horizontal { left: 0; right: 0; top: 50%; border-top: 1px dashed #fafafa; filter: drop-shadow(0 1px 1px #222); }
+.layer-layout-warning { position: absolute; bottom: 6px; padding: 4px 8px; background: #222; color: #ddd; border-radius: 6px; font-size: 11px; }
+.layer-layout-actions { display: flex; align-items: center; gap: 4px; }
+.layer-layout-actions button { width: 29px; height: 29px; padding: 0; border-radius: 8px; }
+.layer-layout-actions span { margin-left: 6px; font-variant-numeric: tabular-nums; }
+.layer-layout-caption { min-height: 28px; align-items: center; }
+.layer-layout-depth { flex: 0 1 260px; display: grid; grid-template-columns: auto minmax(50px,1fr) 44px; align-items: center; gap: 10px; color: #bababa; white-space: nowrap; }
+.layer-layout-depth output { text-align: right; font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { .layer-layout-plane { transition: none; } }
+@media (max-width: 700px) {
+  .layer-split-preview-toolbar { flex-wrap: wrap; }
+  .layer-layout-caption > span:first-child { flex: 1; }
+  .layer-layout-actions span { display: none; }
+}
 .layer-split-inspector { min-height: 0; overflow-y: auto; border-left: 1px solid #ffffff12; background: #ffffff02; scrollbar-width: thin; scrollbar-color: #555 transparent; }
 .layer-split-inspector section { padding: 18px; border-bottom: 1px solid #ffffff0c; }
 .layer-split-section-title { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; }
@@ -92,14 +126,16 @@
 .fine-fill-field > span { color: #b4b4b4; font-size: 11px; }
 .fine-fill-field .node-model-picker.open { z-index: 21; }
 .fine-fill-field .node-model-menu { position: relative; top: auto; margin-top: 4px; max-height: min(220px, 32vh); overflow-y: auto; }
-.fine-layer-body .node-model-picker { width: 100%; }
-.fine-layer-body .node-model-select { width: 100%; min-height: 36px; justify-content: space-between; color: #ddd; border: var(--glass-frame-width) solid transparent; border-radius: 12px; background: var(--glass-control-fill) padding-box, var(--glass-edge) border-box; }
-.fine-layer-body .node-model-select span { font-size: 11px; }
-.fine-layer-body .node-model-select:focus-visible { outline: none; --glass-edge: var(--glass-edge-active); }
-.fine-layer-body .node-model-menu { z-index: 10; }
-.fine-layer-body .node-model-option { width: 100%; justify-content: flex-start; border: 0; border-radius: 8px; background: transparent; color: #ccc; font-size: 11px; }
-.fine-layer-body .node-model-option:is(.selected, .active) { background: #e6e6e6; color: #202020; }
-.fine-layer-body .node-model-option:is(.selected, .active):hover { color: #202020; }
+.layer-split-provider { margin: 0 0 18px; gap: 9px; }
+.layer-split-provider .layer-split-section-title { margin: 0; }
+.layer-split-studio .node-model-picker { width: 100%; }
+.layer-split-studio .node-model-select { width: 100%; min-height: 36px; justify-content: space-between; color: #ddd; border: var(--glass-frame-width) solid transparent; border-radius: 12px; background: var(--glass-control-fill) padding-box, var(--glass-edge) border-box; }
+.layer-split-studio .node-model-select span { font-size: 11px; }
+.layer-split-studio .node-model-select:focus-visible { outline: none; --glass-edge: var(--glass-edge-active); }
+.layer-split-studio .node-model-menu { z-index: 10; }
+.layer-split-studio .node-model-option { width: 100%; justify-content: flex-start; border: 0; border-radius: 8px; background: transparent; color: #ccc; font-size: 11px; }
+.layer-split-studio .node-model-option:is(.selected, .active) { background: #e6e6e6; color: #202020; }
+.layer-split-studio .node-model-option:is(.selected, .active):hover { color: #202020; }
 @media (max-width: 800px) {
   .layer-split-body { grid-template-columns: minmax(0, 1fr) 260px; }
   .layer-split-workspace { padding: 10px; }

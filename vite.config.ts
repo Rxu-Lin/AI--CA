@@ -3,8 +3,11 @@ import react from '@vitejs/plugin-react'
 import { model3DAssetsPlugin } from './server/model3dPlugin.ts'
 import { LayerSplitError, layerSplitPlugin } from './server/layerSplitPlugin.ts'
 import { upscalePlugin } from './server/upscalePlugin.ts'
-import { nanoBanana3Model } from './src/falImageModels.ts'
+import { apiMartNanoBanana3Model, nanoBanana3Model, supportsTransparentPng } from './src/falImageModels.ts'
 import { falImagePlugin } from './server/falImagePlugin.ts'
+import { createOpenAISessions, openAIImagePlugin } from './server/openAIImagePlugin.ts'
+import { assistantPlugin } from './server/assistantPlugin.ts'
+import { createSeedanceService, serveVideoFile } from './server/seedanceService.ts'
 import { workSizeAllowed, type PixelSize } from './src/outpaint.ts'
 import { apiMartVideoModels, happyWanAspectRatio, happyWanAspectRatios, type VideoResolutionTier } from './src/apiMartVideoModels.ts'
 import { deleteProjectMedia } from './server/deleteProjectMedia.ts'
@@ -91,7 +94,7 @@ function configuredProxyUrl() {
 function shouldUseUpstreamProxy(endpoint: string) {
   try {
     const hostname = new URL(endpoint).hostname.toLowerCase()
-    return ['apimart.ai', 'fal.run', 'fal.media'].some(
+    return ['apimart.ai', 'fal.run', 'fal.media', 'api.openai.com'].some(
       (domain) => hostname === domain || hostname.endsWith(`.${domain}`),
     )
   } catch {
@@ -115,7 +118,7 @@ function getUpstreamProxyDispatcher() {
 }
 
 type ApiMode = 'mock' | 'apimart'
-type ImageResolutionTier = '1K' | '1.5K' | '2K' | '3K' | '4K'
+type ImageResolutionTier = '1K' | '1.5K' | '2K' | '3K' | '4K' | '8K'
 
 type ApiConfig = {
   mode: ApiMode
@@ -623,8 +626,17 @@ async function transformProjectImageValues(
   project: ProjectJson,
   transform: (value: string) => Promise<string> | string,
 ) {
+  async function visitSeedance(metadata: unknown) {
+    if (!isJsonRecord(metadata) || !Array.isArray(metadata.referenceImageUrls)) return
+    const refs = metadata.referenceImageUrls
+    for (const [index, value] of refs.entries()) {
+      if (typeof value === 'string' && value) refs[index] = await transform(value)
+    }
+  }
   for (const nodeValue of Array.isArray(project.nodes) ? project.nodes : []) {
     if (!isJsonRecord(nodeValue) || !isJsonRecord(nodeValue.data)) continue
+    await visitSeedance(nodeValue.data.seedance)
+    await visitSeedance(nodeValue.data.seedancePending)
     for (const key of ['imageUrl', 'sourceImageUrl', 'maskUrl', 'outpaintBaseImageUrl', 'outpaintGeneratedUrl']) {
       const value = nodeValue.data[key]
       if (typeof value === 'string' && value) nodeValue.data[key] = await transform(value)
@@ -659,6 +671,7 @@ async function transformProjectImageValues(
 
   for (const historyValue of Array.isArray(project.history) ? project.history : []) {
     if (!isJsonRecord(historyValue)) continue
+    await visitSeedance(historyValue.seedance)
     const value = historyValue.imageUrl
     if (typeof value === 'string' && value) historyValue.imageUrl = await transform(value)
   }
@@ -668,14 +681,22 @@ async function transformProjectVideoValues(
   project: ProjectJson,
   transform: (value: string) => Promise<string> | string,
 ) {
+  async function visitSeedance(metadata: unknown) {
+    if (!isJsonRecord(metadata) || !isJsonRecord(metadata.edit)) return
+    const source = metadata.edit.sourceUrl
+    if (typeof source === 'string' && source) metadata.edit.sourceUrl = await transform(source)
+  }
   for (const nodeValue of Array.isArray(project.nodes) ? project.nodes : []) {
     if (!isJsonRecord(nodeValue) || !isJsonRecord(nodeValue.data)) continue
+    await visitSeedance(nodeValue.data.seedance)
+    await visitSeedance(nodeValue.data.seedancePending)
     const value = nodeValue.data.videoUrl
     if (typeof value === 'string' && value) nodeValue.data.videoUrl = await transform(value)
   }
 
   for (const historyValue of Array.isArray(project.history) ? project.history : []) {
     if (!isJsonRecord(historyValue)) continue
+    await visitSeedance(historyValue.seedance)
     const value = historyValue.videoUrl
     if (typeof value === 'string' && value) historyValue.videoUrl = await transform(value)
   }
@@ -1079,26 +1100,20 @@ function validateReferenceImage(image: { buffer: Buffer; mediaType: string }, in
   }
 }
 
-async function prepareReferenceImages(imageUrls: string[], maxImages: number) {
+async function prepareReferenceImages(imageUrls: string[], maxImages: number, totalLimit = maxTotalReferenceImageBytes) {
   if (imageUrls.length > maxImages) {
     throw new UpstreamHttpError(`当前模型最多支持 ${maxImages} 张参考图，现已连接 ${imageUrls.length} 张。`, 400)
   }
   let totalBytes = 0
   return Promise.all(
     imageUrls.map(async (imageUrl, index) => {
-      if (imageUrl.startsWith('data:image/')) {
-        const image = parseDataUrl(imageUrl)
-        validateReferenceImage(image, index)
-        totalBytes += image.buffer.length
-        if (totalBytes > maxTotalReferenceImageBytes) throw new UpstreamHttpError('参考图总大小超过 48 MB，请减少图片或先压缩。', 400)
-        return imageUrl
-      }
-      if (!shouldInlineReferenceImage(imageUrl)) return imageUrl
-      const image = await loadImageBuffer(imageUrl)
+      const isDataUrl = imageUrl.startsWith('data:image/')
+      if (!isDataUrl && !shouldInlineReferenceImage(imageUrl)) return imageUrl
+      const image = isDataUrl ? parseDataUrl(imageUrl) : await loadImageBuffer(imageUrl)
       validateReferenceImage(image, index)
       totalBytes += image.buffer.length
-      if (totalBytes > maxTotalReferenceImageBytes) throw new UpstreamHttpError('参考图总大小超过 48 MB，请减少图片或先压缩。', 400)
-      return dataUrlFromImage(image)
+      if (totalBytes > totalLimit) throw new UpstreamHttpError(`参考图总大小超过 ${totalLimit / 1024 / 1024} MB，请减少图片或先压缩。`, 400)
+      return isDataUrl ? imageUrl : dataUrlFromImage(image)
     }),
   )
 }
@@ -1138,6 +1153,10 @@ const apiMartModelConfigs: Record<
     defaultResolution: '1K',
     // Website safety limit, not an upstream image count constraint.
     maxReferenceImages: 14,
+  },
+  [apiMartNanoBanana3Model.id]: {
+    ...apiMartNanoBanana3Model,
+    resolutions: [...apiMartNanoBanana3Model.resolutions],
   },
   'gpt-image-2.5-flare': {
     label: 'GPT Image 2.5 Flare',
@@ -1315,6 +1334,19 @@ function apiMartMidjourneySize(size: string, hd: boolean) {
   return ratio
 }
 
+function apiMartImageFileUrl(image: unknown) {
+  if (typeof image === 'string' && image.trim()) return image
+  if (!image || typeof image !== 'object') return undefined
+  const item = image as Record<string, unknown>
+  const directUrl = stringValue(item, ['url', 'image_url', 'imageUrl'])
+  if (directUrl) return directUrl
+  const urls = Array.isArray(item.url) ? item.url : Array.isArray(item.urls) ? item.urls : []
+  const firstUrl = urls.find((value): value is string => typeof value === 'string' && Boolean(value.trim()))
+  if (firstUrl) return firstUrl
+  const base64 = stringValue(item, ['b64_json', 'base64'])
+  if (base64) return base64.startsWith('data:image/') ? base64 : `data:image/png;base64,${base64}`
+}
+
 function apiMartImageUrl(source: unknown) {
   const task = apiMartTaskData(source)
   if (!task) return undefined
@@ -1328,16 +1360,8 @@ function apiMartImageUrl(source: unknown) {
       : []
 
   for (const image of images) {
-    if (typeof image === 'string' && image.trim()) return image
-    if (!image || typeof image !== 'object') continue
-    const item = image as Record<string, unknown>
-    const directUrl = stringValue(item, ['url', 'image_url', 'imageUrl'])
-    if (directUrl) return directUrl
-    const urls = Array.isArray(item.url) ? item.url : Array.isArray(item.urls) ? item.urls : []
-    const firstUrl = urls.find((value): value is string => typeof value === 'string' && Boolean(value.trim()))
-    if (firstUrl) return firstUrl
-    const base64 = stringValue(item, ['b64_json', 'base64'])
-    if (base64) return base64.startsWith('data:image/') ? base64 : `data:image/png;base64,${base64}`
+    const url = apiMartImageFileUrl(image)
+    if (url) return url
   }
 
   return stringValue(result, ['url', 'image_url', 'imageUrl'])
@@ -1393,7 +1417,7 @@ function apiMartResolution(model: string, requested?: ImageResolutionTier) {
   return model.startsWith('gpt-image-') ? resolution.toLowerCase() : resolution
 }
 
-async function readApiMartImageTask(config: ApiConfig, taskId: string) {
+async function readApiMartImageTask(config: ApiConfig, taskId: string, layerDecomposition = false) {
   const isMidjourney = Boolean(apiMartModelConfigs[config.model]?.midjourneyVersion)
   const taskEndpoint = isMidjourney
     ? apiMartSiblingEndpoint(config.endpoint.trim(), `midjourney/${encodeURIComponent(taskId)}`)
@@ -1407,12 +1431,24 @@ async function readApiMartImageTask(config: ApiConfig, taskId: string) {
     return { status: 'failed', error: `API Mart Midjourney 任务需要额外参数（任务 ${taskId}）：${apiMartTaskError(result) || '请检查提示词中的操作参数。'}` }
   }
   const completed = status === 'completed' || status === 'success'
+  if (layerDecomposition) {
+    // A processing task may already expose the background while the foreground is still rendering.
+    if (!completed) return { status: 'pending' }
+    const output = apiMartTaskData(result)?.result as { images?: unknown[] } | undefined
+    const urls = Array.isArray(output?.images) ? output.images.map(apiMartImageFileUrl) : []
+    if (urls.length < 2 || urls.length > 7 || !urls.every((url): url is string => Boolean(url))) {
+      return { status: 'failed', error: 'API Mart 未返回完整的背景和透明前景图层。' }
+    }
+    return { status: 'completed', layerUrls: urls }
+  }
   const imageUrl = isMidjourney ? apiMartMidjourneyImageUrl(result) : apiMartImageUrl(result)
   if (imageUrl && (!isMidjourney || completed)) return { status: 'completed', imageUrl, result }
   return completed ? { status: 'failed', error: 'API Mart 任务已完成，但响应中没有找到图片地址。' } : { status: 'pending' }
 }
 
-async function requestApiMartImage(config: ApiConfig, prompt: string, referenceImageUrls: string[], edit?: { maskUrl?: string; workSize?: PixelSize; submitOnly?: boolean }) {
+async function requestApiMartImage(config: ApiConfig, prompt: string, referenceImageUrls: string[], edit?: {
+  maskUrl?: string; workSize?: PixelSize; submitOnly?: boolean; background?: 'transparent'; layerDecomposition?: boolean
+}) {
   if (!config.apiKey?.trim()) throw new UpstreamHttpError('请先填写 API Mart API Key。', 400)
   // Accept older clients/projects without sending the retired family ID upstream.
   if (config.model === 'gpt-image-2.6') config = { ...config, model: 'gpt-image-2.6-flare' }
@@ -1423,6 +1459,7 @@ async function requestApiMartImage(config: ApiConfig, prompt: string, referenceI
     throw new UpstreamHttpError(`${modelConfig.label}${modelConfig.midjourneyVersion ? ' 在本网站' : ''}最多支持 ${modelConfig.maxReferenceImages} 张参考图。`, 400)
   }
   const isMidjourney = Boolean(modelConfig.midjourneyVersion)
+  const isNano3 = config.model === apiMartNanoBanana3Model.id
   const resolution = apiMartResolution(config.model, config.imageSize)
   const generationEndpoint = isMidjourney
     ? apiMartSiblingEndpoint(config.endpoint.trim(), 'midjourney/generations')
@@ -1442,6 +1479,22 @@ async function requestApiMartImage(config: ApiConfig, prompt: string, referenceI
         resolution,
         n: 1,
       }
+  if (edit?.background !== undefined) {
+    if (!supportsTransparentPng('apimart', config.model) || edit.background !== 'transparent' || edit.layerDecomposition ||
+      edit.workSize || (edit.maskUrl && (isNano3 || !referenceImageUrls.length))) {
+      throw new UpstreamHttpError('当前模型或任务不支持透明背景 PNG。', 400)
+    }
+    payload.background = 'transparent'
+    payload.output_format = 'png'
+  }
+  if (edit?.layerDecomposition) {
+    if (!isNano3 || !edit.submitOnly || edit.maskUrl || referenceImageUrls.length !== 1 || !prompt.trim()) {
+      throw new UpstreamHttpError('自动分层需要 Nano Banana 3、一张原图和拆分描述。', 400)
+    }
+    payload.layer_decomposition = true
+    payload.resolution = '2K'
+    payload.output_format = 'png'
+  }
   // GPT Image 2.5/2.6 use public HTTP(S) references; upload local images first.
   const preparedImages: string[] = []
   if (modelConfig.requiresPublicReferenceUrls) {
@@ -1449,7 +1502,7 @@ async function requestApiMartImage(config: ApiConfig, prompt: string, referenceI
       preparedImages.push(await uploadApiMartReferenceImage(config.endpoint.trim(), config.apiKey.trim(), imageUrl, index, false))
     }
   } else {
-    preparedImages.push(...await prepareReferenceImages(referenceImageUrls, modelConfig.maxReferenceImages))
+    preparedImages.push(...await prepareReferenceImages(referenceImageUrls, modelConfig.maxReferenceImages, isNano3 ? 64 * 1024 * 1024 : undefined))
   }
   if (modelConfig.defaultQuality) payload.quality = modelConfig.defaultQuality
   if (preparedImages.length) payload.image_urls = preparedImages
@@ -1474,7 +1527,7 @@ async function requestApiMartImage(config: ApiConfig, prompt: string, referenceI
   }
 
   const imageUrlFromResponse = isMidjourney ? apiMartMidjourneyImageUrl : apiMartImageUrl
-  const directUrl = imageUrlFromResponse(created)
+  const directUrl = edit?.layerDecomposition ? undefined : imageUrlFromResponse(created)
   if (directUrl) return { data: [{ url: directUrl }], apimart: created }
 
   const taskId = apiMartTaskId(created)
@@ -1488,7 +1541,7 @@ async function requestApiMartImage(config: ApiConfig, prompt: string, referenceI
   // Relax jobs can queue longer; never resubmit a billed generation while polling.
   const pollAttempts = isMidjourney ? 240 : 120
   for (let index = 0; index < pollAttempts; index += 1) {
-    await new Promise((resolve) => setTimeout(resolve, isMidjourney ? 3000 : index === 0 ? 1000 : 2500))
+    await new Promise((resolve) => setTimeout(resolve, isMidjourney || isNano3 ? 3000 : index === 0 ? 1000 : 2500))
     const task = await readApiMartImageTask(config, taskId)
     if (task.error) throw new Error(task.error)
     if (task.imageUrl) return { data: [{ url: task.imageUrl }], apimart: task.result }
@@ -1541,7 +1594,8 @@ async function uploadApiMartReferenceImage(
     throw new UpstreamHttpError(httpFailureMessage(json, response.status, response.statusText, '参考图上传'), response.status)
   }
   if (!json || typeof json !== 'object') throw new Error(`API Mart 未返回参考图 ${index + 1} 的上传地址。`)
-  const uploadedUrl = stringValue(json as Record<string, unknown>, ['url', 'image_url', 'imageUrl'])
+  const uploadedUrl = stringValue(json as Record<string, unknown>, ['url', 'image_url', 'imageUrl']) ||
+    (isJsonRecord(json.data) ? stringValue(json.data, ['url', 'image_url', 'imageUrl']) : undefined)
   if (!uploadedUrl) throw new Error(`API Mart 未返回参考图 ${index + 1} 的上传地址。`)
   if (!allowAssetUrl && (!/^https?:\/\//i.test(uploadedUrl) || shouldInlineReferenceImage(uploadedUrl))) {
     throw new Error(`API Mart 未返回参考图 ${index + 1} 的公网 HTTP(S) 网址，请重新上传图片。`)
@@ -1773,13 +1827,13 @@ async function requestApiMartVideo(
   throw new Error(`API Mart 视频等待超时（任务 ${taskId}），任务可能仍在处理，请在 API Mart 查询此任务，避免重复提交扣费。`)
 }
 
-async function proxyImageGeneration(body: { config?: ApiConfig; prompt?: string; referenceImageUrl?: string; referenceImageUrls?: string[]; maskUrl?: string }) {
+async function proxyImageGeneration(body: { config?: ApiConfig; prompt?: string; referenceImageUrl?: string; referenceImageUrls?: string[]; maskUrl?: string; background?: 'transparent' }) {
   const config = body.config
   const prompt = body.prompt?.trim()
   if (!config || config.mode !== 'apimart') throw new UpstreamHttpError('请选择可用的 API Mart 生图配置。', 400)
   if (!prompt) throw new UpstreamHttpError('请先填写提示词。', 400)
   if (!config.endpoint?.trim()) throw new UpstreamHttpError('请先填写 API Mart Endpoint。', 400)
-  return requestApiMartImage(config, prompt, referenceImageUrlsFromBody(body), body.maskUrl ? { maskUrl: body.maskUrl } : undefined)
+  return requestApiMartImage(config, prompt, referenceImageUrlsFromBody(body), { maskUrl: body.maskUrl, background: body.background })
 }
 
 async function proxyVideoGeneration(body: {
@@ -1802,7 +1856,52 @@ async function proxyVideoGeneration(body: {
 }
 
 function localImageLibraryPlugin(): Plugin {
+  const seedance = createSeedanceService({
+    videoDir: runtimeVideosDir,
+    videoBaseUrl: '/api/projects/assets/' + runtimeImageSessionId + '/videos/',
+    receiptDir: path.join(projectCacheDir, 'seedance-tasks'),
+    localPath: projectAssetPathFromUrl,
+    fetchUpstream, aspectRatioFromSize,
+    uploadImages: (config, images) => prepareVideoReferences(images, 3, (url, index) =>
+      uploadApiMartReferenceImage(config.endpoint.trim(), config.apiKey.trim(), url, index)),
+    uploadVideos: (config, videos) => prepareVideoReferences(videos, 1, (url, index) =>
+      uploadApiMartReferenceVideo(config.endpoint.trim(), config.apiKey.trim(), url, index)),
+    async submit(config, payload) {
+      const endpoint = apiMartVideoEndpoint(config.endpoint.trim())
+      const created = await postJson(endpoint, { Authorization: 'Bearer ' + config.apiKey.trim() }, payload, '视频', AbortSignal.timeout(120_000))
+      return apiMartTaskId(created)
+    },
+    async query(config, taskId) {
+      const endpoint = apiMartTaskEndpoint(config.endpoint.trim(), taskId)
+      const result = await getJson(endpoint, { Authorization: 'Bearer ' + config.apiKey.trim() }, '视频')
+      return { status: apiMartTaskStatus(result), videoUrl: apiMartVideoUrl(result), error: apiMartTaskError(result) }
+    },
+  })
   const configureApiServer = (server: Pick<ViteDevServer, 'middlewares'>) => {
+      server.middlewares.use('/api/seedance', async (req, res, next) => {
+        const op = req.url?.split('?')[0]
+        if (op !== '/submit' && op !== '/status' && op !== '/preview') return next()
+        res.setHeader('Cache-Control', 'no-store')
+        try {
+          if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) throw new UpstreamHttpError('请从画布发起请求。', 403)
+          if (op === '/preview') {
+            if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: '仅支持 GET 或 HEAD 请求。' })
+            const url = new URL(req.url || '', 'http://127.0.0.1').searchParams.get('url')
+            return await serveVideoFile(req, res, await seedance.preview(url ?? ''))
+          }
+          if (req.method !== 'POST') return sendJson(res, 405, { error: '仅支持 POST 请求。' })
+          if (op === '/submit' && !consumeGenerationQuota(req)) throw new UpstreamHttpError('请求过于频繁，请稍后再试。', 429)
+          const body = JSON.parse(await readBody(req))
+          const result = await seedance.request(op === '/submit' ? 'submit' : 'status', body)
+          if (!res.destroyed) sendJson(res, 200, result)
+        } catch (error) {
+          if (res.destroyed || res.headersSent) return
+          const code = (error as { statusCode?: number }).statusCode
+          const status = code && code >= 400 && code <= 599 ? code : error instanceof SyntaxError ? 400 : 502
+          sendJson(res, status, { error: error instanceof Error ? error.message : 'Seedance 视频请求失败。' })
+        }
+      })
+
       server.middlewares.use('/api/images/reverse-prompt', async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
         if (req.method !== 'POST') return next()
         if (!consumeGenerationQuota(req)) {
@@ -1901,13 +2000,7 @@ function localImageLibraryPlugin(): Plugin {
         }
 
         try {
-          const body = JSON.parse(await readBody(req)) as {
-            config?: ApiConfig
-            prompt?: string
-            referenceImageUrl?: string
-            referenceImageUrls?: string[]
-            maskUrl?: string
-          }
+          const body = JSON.parse(await readBody(req)) as Parameters<typeof proxyImageGeneration>[0]
           const result = await proxyImageGeneration(body)
           sendJson(res, 200, result)
         } catch (error) {
@@ -2062,6 +2155,9 @@ function localImageLibraryPlugin(): Plugin {
               sendJson(res, 403, { error: '请从当前画布删除素材。' })
               return
             }
+            if (/\.(mov|mp4|m4v)$/i.test(req.url || '')) {
+              await seedance.removePreview('/api/projects/assets' + req.url).catch(() => {})
+            }
             await deleteProjectMedia(projectCacheDir, req.url || '')
             sendJson(res, 200, { deleted: true })
           } catch {
@@ -2069,7 +2165,7 @@ function localImageLibraryPlugin(): Plugin {
           }
           return
         }
-        if (req.method !== 'GET') {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
           next()
           return
         }
@@ -2081,6 +2177,7 @@ function localImageLibraryPlugin(): Plugin {
           const parts = relativeUrl.split('/').filter(Boolean)
           const sessionId = validateSessionId(parts.shift() || '')
           const filePath = safeChildPath(path.join(projectCacheDir, sessionId), parts.join('/'))
+          if (/\.(mov|mp4|m4v)$/i.test(filePath)) return await serveVideoFile(req, res, filePath)
           const content = await readFile(filePath)
 
           res.statusCode = 200
@@ -2371,24 +2468,31 @@ function localImageLibraryPlugin(): Plugin {
   }
 }
 
+const openAISessions = createOpenAISessions()
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
     react(), model3DAssetsPlugin(), localImageLibraryPlugin(),
+    openAIImagePlugin({
+      readBody, sendJson, fetchUpstream, consumeGenerationQuota,
+      prepareReferences: prepareReferenceImages, aspectRatioFromSize,
+    }, openAISessions),
+    assistantPlugin({ sessions: openAISessions, sendJson, fetchUpstream, consumeGenerationQuota }),
     layerSplitPlugin({
       readBody, sendJson, fetchUpstream, loadImageBuffer, consumeGenerationQuota, imageModels: apiMartModelConfigs,
       async submitMart(config, prompt, refs, maskUrl) {
         try {
-          const result = await requestApiMartImage(config, prompt, refs, { maskUrl, submitOnly: true })
+          const result = await requestApiMartImage(config, prompt, refs, { maskUrl, submitOnly: true, layerDecomposition: config.layerDecomposition, background: config.background })
           return result.requestId ? { requestId: result.requestId } : { imageUrl: result.data?.[0]?.url }
         } catch (error) {
-          throw new LayerSplitError(error instanceof Error ? error.message : 'API Mart 补全提交失败。', error instanceof UpstreamHttpError ? error.statusCode : 502)
+          throw new LayerSplitError(error instanceof Error ? error.message : 'API Mart 图层任务提交失败。', error instanceof UpstreamHttpError ? error.statusCode : 502)
         }
       },
       async readMart(config, id) {
         try {
-          const { status, error, imageUrl } = await readApiMartImageTask(config, id)
-          return { status, error, imageUrl }
+          const { status, error, imageUrl, layerUrls } = await readApiMartImageTask(config, id, config.layerDecomposition)
+          return { status, error, imageUrl, layerUrls }
         } catch (error) {
           throw new LayerSplitError(error instanceof Error ? error.message : '读取 API Mart 任务失败。', error instanceof UpstreamHttpError ? error.statusCode : 502)
         }
@@ -2402,7 +2506,7 @@ export default defineConfig({
     }),
   ],
   resolve: { dedupe: ['react', 'react-dom'] },
-  optimizeDeps: { include: ['react', 'react-dom', 'react-dom/client', 'react/jsx-runtime', 'react/jsx-dev-runtime'] },
+  optimizeDeps: { include: ['react', 'react-dom', 'react-dom/client', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'ag-psd', 'fflate'] },
   server: {
     watch: {
       ignored: [

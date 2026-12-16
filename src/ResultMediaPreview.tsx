@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { ChevronLeft, ChevronRight, X } from 'lucide-react'
+import { seedancePreviewUrl } from './seedance'
 import type { NodeResultVersions } from './resultVersions'
 
 export type ResultMedia = {
@@ -30,6 +31,12 @@ export default function ResultMediaPreview({ media, versions, onViewVersion, onD
     dialog.showModal()
     return () => dialog.close()
   }, [])
+
+  function fallbackVideo(video: HTMLVideoElement) {
+    const preview = seedancePreviewUrl(media.url)
+    if (preview && video.getAttribute('src') !== preview) video.src = preview
+    else setFailedUrl(media.url)
+  }
 
   function fitMedia(width: number, height: number) {
     if (width > 0 && height > 0) setMeasured({ url: media.url, ratio: width / height })
@@ -85,6 +92,7 @@ export default function ResultMediaPreview({ media, versions, onViewVersion, onD
           autoPlay={media.playback?.paused === false}
           muted={media.playback?.muted}
           onLoadedMetadata={({ currentTarget: video }) => {
+            if (!video.videoWidth) return fallbackVideo(video)
             fitMedia(video.videoWidth, video.videoHeight)
             if (media.playback) {
               video.volume = media.playback.volume
@@ -93,7 +101,7 @@ export default function ResultMediaPreview({ media, versions, onViewVersion, onD
             }
           }}
           onResize={({ currentTarget: video }) => fitMedia(video.videoWidth, video.videoHeight)}
-          onError={() => setFailedUrl(media.url)}
+          onError={({ currentTarget }) => fallbackVideo(currentTarget)}
         />
       ) : (
         <img

@@ -1,17 +1,20 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, ChevronDown, Download, Eye, EyeOff, Layers, Loader2, Plus, RotateCcw, WandSparkles, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronDown, Download, Eye, EyeOff, Layers, Loader2, LockKeyhole, Plus, Redo2, RotateCcw, Undo2, UnlockKeyhole, WandSparkles, X } from 'lucide-react'
 import UnifiedRange from './UnifiedRange'
+import GenerationSelect from './GenerationSelect'
 import { exportLayerPngs, exportLayerPsd, loadLayerImage, moveRasterLayer, type LayerDocument, type LayerSplitJob, type RasterLayer } from './layerDocument'
-import { nanoDecompositionModel } from './falImageModels'
-import { falConfigReady } from './falConfig'
+import { apiMartNanoBanana3Model, nanoDecompositionModel } from './falImageModels'
+import { falConfigLabel, falConfigReady } from './falConfig'
 import { useFalConfig } from './useFalConfig'
 import FalServiceStatus from './FalServiceStatus'
 import FineLayerEditor from './FineLayerEditor'
+import LayerLayoutStage from './LayerLayoutStage'
+import { identityTransform, withLayerLocks, type LayerTransform } from './layerLayout'
 import { emptyFineDraft, undoLayerFill, type FineLayerDraft } from './fineLayerDocument'
-import type { FillProvider, LayerFillOptions } from './layerFill'
+import { splitLayerLimits, type FillProvider, type LayerFillOptions, type SplitProvider } from './layerFill'
+import type { LayerSplitInput } from './layerSplitClient'
 import './LayerSplitStudio.css'
 
-export type LayerSplitInput = Pick<LayerSplitJob, 'width' | 'height' | 'numLayers' | 'caption' | 'layerDescriptions'> & { imageUrl: string }
 type Props = {
   sourceImageUrl: string
   sourceName: string
@@ -33,27 +36,43 @@ type Props = {
 }
 
 export default function LayerSplitStudio(props: Props) {
-  const [doc, setDoc] = useState(props.document)
+  const [doc, setDoc] = useState(() => props.document && withLayerLocks(props.document))
+  const saved = useRef(doc)
+  const lastSent = useRef<LayerDocument | undefined>(undefined)
+  const history = useRef<{ past: LayerDocument[]; future: LayerDocument[] }>({ past: [], future: [] })
   const [view, setView] = useState<'layers' | 'fine'>(props.fineDraft || !props.document && !props.job ? 'fine' : 'layers')
   const [fineDraft, setFineDraft] = useState(props.fineDraft)
   const [fineLocked, setFineLocked] = useState(false)
   const [fineWorking, setFineWorking] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [selectedId, setSelectedId] = useState(props.document?.layers.at(-1)?.id || '')
-  const nanoJob = props.job?.model === nanoDecompositionModel ? props.job : undefined
+  const martJob = props.job?.model === apiMartNanoBanana3Model.id
+  const nanoJob = martJob || props.job?.model === nanoDecompositionModel ? props.job : undefined
   const pendingLegacyJob = Boolean(props.job && !doc && !nanoJob)
+  const splitServices = props.fill.services.filter(service => service.value !== 'openai')
+  const [provider, setProvider] = useState<SplitProvider>(() => {
+    if (props.job) return martJob ? 'apimart' : 'fal'
+    const initial = props.fill.initial.provider
+    if (initial === 'openai') return props.fill.apiMart.apiKey.trim() ? 'apimart' : 'fal'
+    return initial
+  })
+  const mart = provider === 'apimart'
+  const { min, max } = splitLayerLimits[provider]
+  const providerLabel = mart ? 'API Mart' : 'fal'
   const [numLayers, setNumLayers] = useState(nanoJob?.numLayers ?? 4)
   const [layerText, setLayerText] = useState(nanoJob?.layerDescriptions?.join('\n') || '')
   const descriptions = layerText.split('\n').map(line => line.trim()).filter(Boolean)
-  const descriptionError = descriptions.length && (descriptions.length < 3 || descriptions.length > 6 || descriptions.some(line => line.length > 200))
-    ? '请填写 3–6 行描述，每行最多 200 字。' : ''
+  const targetLayers = Math.max(min, Math.min(max, descriptions.length || numLayers))
+  const descriptionError = descriptions.length && (descriptions.length < min || descriptions.length > max || descriptions.some(line => line.length > 200))
+    ? `请填写 ${min}–${max} 行描述，每行最多 200 字。` : ''
   const [caption, setCaption] = useState(props.job?.caption || '')
   const fal = useFalConfig()
   const [splitSettingsOpen, setSplitSettingsOpen] = useState(!props.document)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [action, setAction] = useState('')
-  const [compareOriginal, setCompareOriginal] = useState(false)
+  const [previewMode, setPreviewMode] = useState<'flat' | 'explode' | 'original'>('flat')
+  const [depth, setDepth] = useState(48)
   const [sourceSize, setSourceSize] = useState<{ width: number; height: number } | null>(null)
   const [sourceError, setSourceError] = useState('')
   const dialogRef = useRef<HTMLElement>(null)
@@ -63,7 +82,8 @@ export default function LayerSplitStudio(props: Props) {
   const busy = props.running || Boolean(action)
   const settingsLocked = busy || Boolean(props.job && !doc)
   const selected = doc?.layers.find(layer => layer.id === selectedId)
-  const ready = falConfigReady(fal)
+  const ready = mart ? Boolean(props.fill.apiMart.apiKey.trim() && props.fill.apiMart.endpoint.trim()) : falConfigReady(fal)
+  const providerStatus = mart ? (ready ? '已配置' : '未配置') : falConfigLabel(fal)
 
   useEffect(() => {
     let cancelled = false
@@ -73,7 +93,10 @@ export default function LayerSplitStudio(props: Props) {
     return () => { cancelled = true }
   }, [props.sourceImageUrl])
   useEffect(() => {
-    setDoc(props.document)
+    const next = props.document && withLayerLocks(props.document)
+    if (props.document !== lastSent.current) history.current = { past: [], future: [] }
+    saved.current = next
+    setDoc(next)
     setSelectedId(current => props.document?.layers.some(layer => layer.id === current) ? current : props.document?.layers.at(-1)?.id || '')
     setDirty(false)
     if (props.document) setSplitSettingsOpen(false)
@@ -94,7 +117,31 @@ export default function LayerSplitStudio(props: Props) {
     return () => observer.disconnect()
   }, [view])
 
-  function change(next: LayerDocument) { setDoc(next); setDirty(true) }
+  function change(next: LayerDocument) {
+    if (!doc || next === doc) return
+    history.current = { past: [...history.current.past.slice(-39), doc], future: [] }
+    setDoc(next); setDirty(next !== saved.current); setNotice('')
+  }
+  function stepHistory(redo: boolean) {
+    if (!doc || busy) return
+    const { past, future } = history.current
+    const next = (redo ? future : past).at(-1)
+    if (!next) return
+    history.current = redo ? { past: [...past, doc], future: future.slice(0, -1) } : { past: past.slice(0, -1), future: [...future, doc] }
+    setDoc(next); setDirty(next !== saved.current); setNotice('')
+  }
+  async function saveChanges(next: LayerDocument) {
+    lastSent.current = next
+    await props.onSave(next)
+    saved.current = next; setDirty(false)
+  }
+  function transformLayer(id: string, transform: LayerTransform) {
+    const layer = doc?.layers.find(item => item.id === id)
+    if (!doc || !layer || layer.locked || busy) return
+    const old = layer.transform ?? identityTransform
+    if (transform.x === old.x && transform.y === old.y && transform.scale === old.scale) return
+    change({ ...doc, layers: doc.layers.map(item => item.id === id ? { ...item, transform } : item) })
+  }
   function updateLayer(patch: Partial<RasterLayer>) {
     if (doc) change({ ...doc, layers: doc.layers.map(layer => layer.id === selectedId ? { ...layer, ...patch } : layer) })
   }
@@ -109,7 +156,7 @@ export default function LayerSplitStudio(props: Props) {
     closingRef.current = true
     try {
       if (doc && dirty) {
-        setAction('保存'); await props.onSave(doc)
+        setAction('保存'); await saveChanges(doc)
       }
       props.onClose()
     } catch (reason) { setError(reason instanceof Error ? reason.message : '保存失败，图层调整仍保留在当前窗口。') }
@@ -119,7 +166,7 @@ export default function LayerSplitStudio(props: Props) {
   async function completeFine(next: LayerDocument) {
     if (fineDraft?.targetLayerId && doc) {
       await props.onSave(next)
-      setDoc(next); setDirty(false)
+      setDoc(withLayerLocks(next)); setDirty(false)
       updateFineDraft(undefined); setView('layers'); setNotice('补全已应用，可撤销本次补全。')
     } else {
       if (!props.onCreateFine) throw new Error('无法保存精细分层结果，请重新打开编辑器。')
@@ -130,8 +177,8 @@ export default function LayerSplitStudio(props: Props) {
   const serviceStatus = <FalServiceStatus onOpenSettings={() => props.onOpenApiSettings('fal')} />
   async function run() {
     await perform('提交', async () => {
-      if (!ready) throw new Error('请先到顶部 API 设置 → fal 专项服务配置密钥。')
-      if (doc && dirty) await props.onSave(doc)
+      if (!ready) throw new Error(`请先在顶部 API 设置中配置 ${providerLabel}。`)
+      if (doc && dirty) await saveChanges(doc)
       const source = await loadLayerImage(props.sourceImageUrl)
       if (source.naturalWidth * source.naturalHeight > 16_777_216) throw new Error('请使用不超过 1600 万像素的图片。')
       const canvas = window.document.createElement('canvas')
@@ -139,7 +186,7 @@ export default function LayerSplitStudio(props: Props) {
       canvas.getContext('2d')!.drawImage(source, 0, 0)
       await props.onRun({
         imageUrl: canvas.toDataURL('image/png'), width: canvas.width, height: canvas.height,
-        numLayers: descriptions.length || numLayers, caption, ...(descriptions.length ? { layerDescriptions: descriptions } : {}),
+        provider, numLayers: targetLayers, caption, ...(descriptions.length ? { layerDescriptions: descriptions } : {}),
       })
     })
   }
@@ -148,6 +195,10 @@ export default function LayerSplitStudio(props: Props) {
     <div className="layer-split-backdrop" onPointerDown={event => { if (event.target === event.currentTarget) void close() }}>
       <section className="layer-split-studio" ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="layer-split-title" tabIndex={-1}
         onKeyDown={event => {
+          if (doc && view === 'layers' && previewMode !== 'original' && (event.ctrlKey || event.metaKey) && !event.altKey &&
+            !(event.target as HTMLElement).closest('input, textarea, select, [contenteditable=true]') && ['z', 'y'].includes(event.key.toLowerCase())) {
+            event.preventDefault(); event.stopPropagation(); stepHistory(event.shiftKey || event.key.toLowerCase() === 'y')
+          }
           if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); void close() }
           if (event.key === 'Tab') {
             const items = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex="0"]') || []).filter(item => item.getClientRects().length)
@@ -169,7 +220,7 @@ export default function LayerSplitStudio(props: Props) {
         </nav>
         {view === 'fine' ? <FineLayerEditor
           key={fineDraft?.targetLayerId || 'source'}
-          sourceImageUrl={props.sourceImageUrl} document={doc} draft={fineDraft} serviceStatus={serviceStatus} ready={ready}
+          sourceImageUrl={props.sourceImageUrl} document={doc} draft={fineDraft} serviceStatus={serviceStatus} ready={falConfigReady(fal)}
           fill={props.fill} onOpenApiSettings={props.onOpenApiSettings} onExtract={props.onExtract}
           onDraft={updateFineDraft} onComplete={completeFine} onLockChange={setFineLocked} onWorkingChange={setFineWorking}
         /> : <>
@@ -177,34 +228,55 @@ export default function LayerSplitStudio(props: Props) {
           <div className="layer-split-workspace">
             <div className="layer-split-preview-toolbar">
               <div className="layer-split-tabs" aria-label="预览方式">
-                <button type="button" aria-pressed={!compareOriginal} onClick={() => setCompareOriginal(false)}>{doc ? '图层合成' : '待拆分原图'}</button>
-                {doc && <button type="button" aria-pressed={compareOriginal} onClick={() => setCompareOriginal(true)}>原图对比</button>}
+                <button type="button" aria-pressed={!doc || previewMode === 'flat'} onClick={() => setPreviewMode('flat')}>{doc ? '2D 编辑' : '待拆分原图'}</button>
+                {doc && <>
+                  <button type="button" aria-pressed={previewMode === 'explode'} onClick={() => setPreviewMode('explode')}><Layers size={13} />图层展开</button>
+                  <button type="button" aria-pressed={previewMode === 'original'} onClick={() => setPreviewMode('original')}>原图对比</button>
+                </>}
               </div>
-              <span>{size ? `${size.width} × ${size.height}` : '正在读取…'}</span>
+              <div className="layer-layout-actions">
+                {doc && previewMode !== 'original' && <>
+                  <button type="button" title="撤销" aria-label="撤销图层调整" disabled={busy || !history.current.past.length} onClick={() => stepHistory(false)}><Undo2 size={15} /></button>
+                  <button type="button" title="重做" aria-label="重做图层调整" disabled={busy || !history.current.future.length} onClick={() => stepHistory(true)}><Redo2 size={15} /></button>
+                </>}
+                <span>{size ? `${size.width} × ${size.height}` : '正在读取…'}</span>
+              </div>
             </div>
             <div className="layer-split-stage" ref={stageRef}>
-              <div className="layer-split-image" style={{ aspectRatio: size ? `${size.width}/${size.height}` : '1', width: Math.max(1, Math.min(stageSize.width, stageSize.height * (size ? size.width / size.height : 1))) }}>
-                {doc && !compareOriginal ? doc.layers.filter(layer => layer.visible).map(layer => (
-                  <img key={layer.id} src={layer.imageUrl} alt={layer.name} draggable={false} style={{
-                    opacity: layer.opacity, left: `${100 * layer.x / doc.width}%`, top: `${100 * layer.y / doc.height}%`,
-                    width: `${100 * layer.width / doc.width}%`, height: `${100 * layer.height / doc.height}%`,
-                  }} />
-                )) : <img src={props.sourceImageUrl} alt="拆分原图" draggable={false} />}
-              </div>
+              {doc && <LayerLayoutStage doc={doc} stageSize={stageSize} selectedId={selectedId} onSelect={setSelectedId} onTransform={transformLayer}
+                exploded={previewMode === 'explode'} depth={depth} disabled={busy} hidden={previewMode === 'original'} />}
+              {(!doc || previewMode === 'original') && <div className="layer-split-image" style={{ aspectRatio: size ? `${size.width}/${size.height}` : '1', width: Math.max(1, Math.min(stageSize.width, stageSize.height * (size ? size.width / size.height : 1))) }}>
+                <img src={props.sourceImageUrl} alt="拆分原图" draggable={false} />
+              </div>}
               {props.running && <div className="layer-split-progress" role="status"><Loader2 size={20} className="export-spinner" /><strong>{props.progress || '正在拆分图层…'}</strong><span>可以关闭窗口，结果会保留在画布中</span></div>}
             </div>
-            <div className="layer-split-caption"><span>{props.sourceName}</span><span>{doc ? `${doc.layers.length} 个透明图层 · 原图尺寸画布` : '透明区域以棋盘格显示'}</span></div>
+            <div className="layer-split-caption layer-layout-caption"><span>{props.sourceName}</span>
+              {doc && previewMode === 'explode' ? <label className="layer-layout-depth">层间距
+                <UnifiedRange aria-label="层间距" min={0} max={100} value={depth} onValueChange={setDepth} /><output>{depth} px</output>
+              </label> : <span>{doc && previewMode !== 'original' ? '拖动可见元素移动 · 拖动角点等比缩放' : '透明区域以棋盘格显示'}</span>}
+            </div>
           </div>
           <aside className="layer-split-inspector">
             <section className="layer-split-settings">
-              {serviceStatus}
+              {pendingLegacyJob ? serviceStatus : <div className="fine-fill-field layer-split-provider">
+                <div className="layer-split-section-title">
+                  <strong>分层 API</strong>
+                  <button type="button" disabled={busy} onClick={() => props.onOpenApiSettings(provider)}>
+                    {providerStatus} · API 设置
+                  </button>
+                </div>
+                <GenerationSelect label="分层 API" menuLabel="选择分层服务" value={provider} options={splitServices}
+                  disabled={settingsLocked} onChange={value => { setProvider(value as SplitProvider); setError('') }} />
+                {mart && !settingsLocked && <span>按 7 张预扣，完成后按实际用量结算</span>}
+                {!mart && fal.authError && <p className="layer-split-help" role="alert">{fal.authError}</p>}
+              </div>}
               {!pendingLegacyJob && <div className="layer-split-section-title"><button type="button" className="layer-split-settings-toggle" aria-expanded={splitSettingsOpen} onClick={() => setSplitSettingsOpen(!splitSettingsOpen)}><strong>拆分设置</strong><ChevronDown size={13} /></button></div>}
               {!pendingLegacyJob && splitSettingsOpen && <>
-              <p className="layer-split-model">Nano Banana 3 <span>via fal · 2K</span></p>
-              <label className="layer-split-range-label">目标图层数<output>{descriptions.length || numLayers}</output></label>
-              <UnifiedRange aria-label="目标图层数" min={3} max={6} step={1} value={descriptions.length ? Math.max(3, Math.min(6, descriptions.length)) : numLayers} disabled={settingsLocked || Boolean(descriptions.length)} onValueChange={setNumLayers} />
+              <p className="layer-split-model">Nano Banana 3 <span>2K · PNG</span></p>
+              <label className="layer-split-range-label">目标图层数（含背景）<output>{descriptions.length || targetLayers}</output></label>
+              <UnifiedRange aria-label="目标图层数" min={min} max={max} step={1} value={targetLayers} disabled={settingsLocked || Boolean(descriptions.length)} onValueChange={setNumLayers} />
               <label className="layer-split-description">图层描述 <span>可选 · 每行一层，背景在前</span>
-                <textarea aria-label="图层描述" placeholder={'背景与台面\n主体产品\n前景装饰'} disabled={settingsLocked} value={layerText} maxLength={1300} onChange={event => setLayerText(event.target.value)} />
+                <textarea aria-label="图层描述" placeholder={'背景与台面\n主体产品\n前景装饰'} disabled={settingsLocked} value={layerText} maxLength={1500} onChange={event => setLayerText(event.target.value)} />
               </label>
               {descriptionError && <p className="layer-split-help" role="alert">{descriptionError}</p>}
               <label className="layer-split-description">画面描述 <span>可选</span><textarea placeholder="描述主体、背景及被遮挡内容，帮助模型理解画面" maxLength={2000} value={caption} disabled={settingsLocked} onChange={event => setCaption(event.target.value)} /></label>
@@ -212,15 +284,18 @@ export default function LayerSplitStudio(props: Props) {
               </>}
             </section>
             {doc ? <section className="layer-split-layers">
+              {martJob && nanoJob && doc.layers.length !== nanoJob.numLayers && <p className="layer-split-help">目标为 {nanoJob.numLayers} 层，API Mart 实际返回 {doc.layers.length} 层，已全部保留。</p>}
               <div className="layer-split-section-title"><strong>图层 <span>{doc.layers.length}</span></strong><span>由上到下</span></div>
               <div className="layer-split-layer-list">
                 {[...doc.layers].reverse().map(layer => <div className={`layer-split-layer ${layer.id === selectedId ? 'active' : ''}`} key={layer.id}>
                   <button type="button" className="layer-split-visibility" disabled={busy} aria-label={`${layer.visible ? '隐藏' : '显示'}${layer.name}`} aria-pressed={layer.visible} onClick={() => change({ ...doc, layers: doc.layers.map(item => item.id === layer.id ? { ...item, visible: !item.visible } : item) })}>{layer.visible ? <Eye size={15} /> : <EyeOff size={15} />}</button>
                   <button type="button" className="layer-split-layer-pick" disabled={busy} aria-pressed={layer.id === selectedId} onClick={() => setSelectedId(layer.id)}><img src={layer.imageUrl} alt="" /><span>{layer.name}</span></button>
+                  <button type="button" className="layer-split-visibility" disabled={busy} aria-label={`${layer.locked ? '解锁' : '锁定'}${layer.name}`} title={layer.locked ? '解锁位置和大小' : '锁定位置和大小'} aria-pressed={Boolean(layer.locked)} onClick={() => change({ ...doc, layers: doc.layers.map(item => item.id === layer.id ? { ...item, locked: !item.locked } : item) })}>{layer.locked ? <LockKeyhole size={14} /> : <UnlockKeyhole size={14} />}</button>
                 </div>)}
               </div>
               {selected && <div className="layer-split-layer-controls">
                 <label>图层名称<input value={selected.name} maxLength={80} disabled={busy} onChange={event => updateLayer({ name: event.target.value || '未命名图层' })} /></label>
+                <button type="button" className="fine-layer-wide" disabled={busy || selected.locked || !selected.transform} onClick={() => updateLayer({ transform: undefined })}><RotateCcw size={14} />还原位置和大小</button>
                 <div className="layer-split-order">
                   <button type="button" aria-label="上移图层" disabled={busy || doc.layers.at(-1)?.id === selectedId} onClick={() => change(moveRasterLayer(doc, selectedId, 1))}><ArrowUp size={15} />上移</button>
                   <button type="button" aria-label="下移图层" disabled={busy || doc.layers[0]?.id === selectedId} onClick={() => change(moveRasterLayer(doc, selectedId, -1))}><ArrowDown size={15} />下移</button>
@@ -237,10 +312,10 @@ export default function LayerSplitStudio(props: Props) {
         </div>
         {(error || props.error || sourceError) && <div className="layer-split-error" role="alert">{error || props.error || sourceError}</div>}
         <footer className="layer-split-foot">
-          <span className="layer-split-foot-note" role="status">{action ? `正在${action}…` : notice || (dirty ? '图层已调整，关闭窗口时自动保存' : doc ? '透明图层可导出为 PSD 或 PNG 图层包' : !ready ? '请先配置 fal 接口' : props.job ? '分层任务已提交，可继续获取结果' : 'Run 将提交一次图层拆分任务')}</span>
+          <span className="layer-split-foot-note" role="status">{action ? `正在${action}…` : notice || (dirty ? '图层已调整，关闭窗口时自动保存' : doc ? '透明图层可导出为 PSD 或 PNG 图层包' : !ready ? `请先配置 ${providerLabel} 接口` : props.job ? '分层任务已提交，可继续获取结果' : 'Run 将提交一次图层拆分任务')}</span>
           <div>
             {doc && <>
-              <button type="button" disabled={busy || !dirty} onClick={() => void perform('保存', async () => { await props.onSave(doc); setDirty(false); setNotice('图层调整已保存。') })}>保存到画布</button>
+              <button type="button" disabled={busy || !dirty} onClick={() => void perform('保存', async () => { await saveChanges(doc); setNotice('图层调整已保存。') })}>保存到画布</button>
               <button type="button" disabled={busy} onClick={() => void perform('导出 PNG', () => exportLayerPngs(doc, props.sourceName))}>PNG 图层</button>
               <button type="button" className="layer-split-export" disabled={busy} onClick={() => void perform('导出 PSD', () => exportLayerPsd(doc, props.sourceName))}><Download size={14} />导出 PSD</button>
             </>}

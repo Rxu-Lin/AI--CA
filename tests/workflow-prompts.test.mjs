@@ -1,10 +1,11 @@
 import test from 'node:test'
+import { openAIModelIds } from '../src/openAIImages.ts'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { createRequire } from 'node:module'
 import ts from 'typescript'
-import { nanoBanana3Model } from '../src/falImageModels.ts'
+import { apiMartNanoBanana3Model, imageModelForProvider, nanoBanana3Model, nearestFalAspectRatio, supportsTransparentPng } from '../src/falImageModels.ts'
 import { apiMartVideoModels, videoCanvasSize } from '../src/apiMartVideoModels.ts'
 
 const source = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
@@ -31,7 +32,8 @@ function helpers(names, dependencies = {}) {
   }
   visit(ast)
   assert.equal(functions.length, names.length)
-  const context = vm.createContext({ require, exports: {}, generationPromptText, videoCanvasSize, ...versionsModule.exports, ...dependencies })
+  const context = vm.createContext({ require, exports: {}, generationPromptText, videoCanvasSize, ...versionsModule.exports,
+    imageModelForProvider, apiMartNanoBanana3Model, nearestFalAspectRatio, supportsTransparentPng, ...dependencies })
   vm.runInContext(compile(functions.join('\n')), context)
   return context
 }
@@ -182,7 +184,7 @@ test('a canvas can run mixed image providers and serialize each node without cop
   assert.ok(saved.every(n => !('apiKey' in n.data) && !('endpoint' in n.data) && n.data.status === 'done'))
 })
 
-test('a fal node Run forwards its saved transparent PNG choice only for Nano Banana 3', async () => {
+test('a fal node keeps the saved transparent PNG choice but omits it for unsupported models', async () => {
   const { context } = generationHarness('image', '透明底的产品')
   const other = { ...nanoBanana3Model, id: 'gemini-3-pro-image-preview' }
   context.falImageModels = [other, nanoBanana3Model]
@@ -207,6 +209,62 @@ test('a fal node Run forwards its saved transparent PNG choice only for Nano Ban
   assert.deepEqual(received.map(p => [p.model, p.background, p.imageSize]), [
     [nanoBanana3Model.id, 'transparent', '2K'], [other.id, undefined, '2K'], [nanoBanana3Model.id, undefined, '2K'],
   ])
+})
+
+test('GPT Image 2.6 forwards transparent PNG only when enabled for each provider with or without references', async () => {
+  const received = []
+  const record = mode => async payload => {
+    received.push({ mode, model: payload.model ?? payload.config.model, refs: payload.referenceImageUrls, background: payload.background })
+    return '/result.png'
+  }
+  const { requestGeneratedImage } = helpers(['requestGeneratedImage', 'getValueByPath', 'imageFromResponse'], {
+    requestOpenAIImage: record('openai'), requestFalImage: record('fal'),
+    fetch: async (url, init) => {
+      assert.equal(url, '/api/images/generate')
+      await record('apimart')(JSON.parse(init.body))
+      return Response.json({ data: [{ url: 'https://cdn.example/output.png' }] })
+    },
+    isLocalCanvas: () => true, cacheCanvasImage: async url => url,
+  })
+  for (const mode of ['apimart', 'fal', 'openai']) for (const model of ['gpt-image-2.6-flare', 'gpt-image-2.6-sunburst']) {
+    for (const refs of [[], ['https://cdn.example/source.png']]) for (const enabled of [true, false]) {
+      await requestGeneratedImage('透明贴纸', { mode, model }, refs, undefined, enabled)
+      assert.deepEqual(plain(received.pop()), plain({ mode, model, refs, background: enabled ? 'transparent' : undefined }))
+    }
+  }
+})
+
+test('Nano Banana 3 follows provider switches, isolates keys and applies transparency only to the selected model', async () => {
+  const { context } = generationHarness('image', '透明产品')
+  const other = { ...nanoBanana3Model, id: 'gemini-3-pro-image-preview' }
+  context.apiMartModels = [other, apiMartNanoBanana3Model]
+  context.falImageModels = [other, nanoBanana3Model]
+  context.apiConfig = { ...context.apiConfig, mode: 'apimart', apiKey: 'mart-only', model: other.id }
+  context.apiModePreset = mode => ({ mode })
+  const requests = []
+  const request = helpers(['requestGeneratedImage', 'getValueByPath', 'imageFromResponse'], {
+    nanoBanana3Model, isLocalCanvas: () => true,
+    fetch: async (url, init) => {
+      assert.equal(url, '/api/images/generate')
+      requests.push(JSON.parse(init.body))
+      return Response.json({ data: [{ url: 'https://cdn.example/output.png' }] })
+    },
+  })
+  context.requestGeneratedImage = request.requestGeneratedImage
+  const data = { kind: 'image', model: nanoBanana3Model.id, imageProvider: 'apimart', imageSize: '2K', transparentBackground: true }
+  Object.assign(context.nodes[0].data, data)
+  await context.generateImageInNode('output')
+  assert.equal(requests[0].config.model, apiMartNanoBanana3Model.id)
+  assert.equal(requests[0].config.apiKey, 'mart-only')
+  assert.equal(requests[0].background, 'transparent')
+  assert.equal(context.referenceRequestSize(requests[0].config, 1250, 1000), '5:4')
+  const fal = context.nodeImageConfig(context.apiConfig, { ...context.nodes[0].data, imageProvider: 'fal', imageSize: '8K' })
+  assert.deepEqual([fal.model, fal.apiKey, fal.imageSize], [nanoBanana3Model.id, '', '2K'])
+  context.nodes[0].data.transparentBackground = false
+  await context.generateImageInNode('output')
+  Object.assign(context.nodes[0].data, { model: other.id, transparentBackground: true })
+  await context.generateImageInNode('output')
+  assert.deepEqual(requests.map(r => r.background), ['transparent', undefined, undefined])
 })
 
 test('Reference Size follows Image 1 through replacement and keeps exact sizes on each output version', async () => {
@@ -574,8 +632,9 @@ test('image and video show all generation controls in the active floating panel 
   const selectModule = vm.createContext({ require, exports: {} })
   vm.runInContext(compile(readFileSync(new URL('../src/GenerationSelect.tsx', import.meta.url), 'utf8')), selectModule)
   const model = { id: 'test', label: 'test', resolutions: ['1K'], defaultResolution: '1K', minDuration: 1, maxDuration: 10, defaultDuration: 5, maxReferenceVideos: 1 }
+  const gptModels = openAIModelIds.map(id => ({ ...model, id }))
   const aspectRatio = { value: '1:1', label: '1:1', size: '1024x1024', cssRatio: '1 / 1' }
-  const context = helpers(['WorkflowCard', 'promptContainsMentionToken', 'activePromptMentions', 'parseImageSize', 'mediaCardWidth', 'referenceFramePixels'], {
+  const context = helpers(['WorkflowCard', 'providerImageModels', 'promptContainsMentionToken', 'activePromptMentions', 'parseImageSize', 'mediaCardWidth', 'referenceFramePixels'], {
     ...React, ...icons, ImageIcon: icons.Image, mediaDataForCopy: mediaModule.exports.mediaDataForCopy,
     ...inputDependencies,
     useUpdateNodeInternals: () => () => {},
@@ -587,10 +646,11 @@ test('image and video show all generation controls in the active floating panel 
     getAspectRatioOption: () => aspectRatio, aspectRatioOptions: [aspectRatio],
     defaultApiConfig: { size: '1024x1024' },
     defaultOutpaintInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
-    findCanvasImageModel: id => id === nanoBanana3Model.id ? nanoBanana3Model : model, findApiMartVideoModel: () => model,
-    falImageModels: [model, nanoBanana3Model],
+    findCanvasImageModel: id => [nanoBanana3Model, apiMartNanoBanana3Model, ...gptModels].find(m => m.id === id) ?? model, findApiMartVideoModel: () => model,
+    falImageModels: [model, nanoBanana3Model, ...gptModels],
+    openAIModelIds, openAIModels: gptModels,
     nanoBanana3Model,
-    apiMartModels: [model], apiMartVideoModels: [model], apiModelDisplayName: () => 'Test Model',
+    apiMartModels: [model, apiMartNanoBanana3Model, ...gptModels], apiMartVideoModels: [model], apiModelDisplayName: () => 'Test Model',
   })
   for (const kind of ['image', 'video']) {
     const props = {
@@ -599,7 +659,9 @@ test('image and video show all generation controls in the active floating panel 
     }
     if (kind === 'image') {
       for (const [apiMode, selectedModel, transparentOption] of [
-        ['fal', nanoBanana3Model.id, true], ['fal', model.id, false], ['apimart', model.id, false],
+        ['fal', nanoBanana3Model.id, true], ['apimart', apiMartNanoBanana3Model.id, true],
+        ['fal', model.id, false], ['apimart', model.id, false],
+        ...['fal', 'apimart', 'openai'].flatMap(mode => gptModels.map(({ id }) => [mode, id, mode === 'openai' || id.startsWith('gpt-image-2.6-')])),
       ]) {
         const data = { ...props.data, apiMode, model: selectedModel, transparentBackground: true }
         const markup = renderToStaticMarkup(React.createElement(context.WorkflowCard, { ...props, data }))

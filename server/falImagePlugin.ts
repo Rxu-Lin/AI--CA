@@ -1,8 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin, ViteDevServer } from 'vite'
-import { falImageEndpoint, falImageReferenceLimit, nanoBanana3Model, nearestFalAspectRatio } from '../src/falImageModels.ts'
+import { falImageEndpoint, falImageReferenceLimit, nanoBanana3Model, nearestFalAspectRatio, supportsTransparentPng } from '../src/falImageModels.ts'
 import { FalQueueError, falKey, falQueueRequest, falTaskId } from './falQueue.ts'
 import { workSizeAllowed, type PixelSize } from '../src/outpaint.ts'
+import { imagePixelSize } from './imageDimensions.ts'
 
 type Json = Record<string, unknown>
 type Dependencies = {
@@ -31,17 +32,7 @@ export function falSize(model: string, size: string, resolution: string, editing
     const aspect_ratio = nearestFalAspectRatio(ratioWidth, ratioHeight, supportedRatios)
     return { aspect_ratio, resolution }
   }
-  const gpt = model.startsWith('gpt-')
-  const limit = gpt ? 3 : 16
-  const aspect = Math.min(limit, Math.max(1 / limit, ratio))
-  // Tier is a pixel budget. GPT additionally caps the long side and requires multiples of 16.
-  const pixels = Math.min((parseFloat(resolution) * 1024) ** 2, gpt ? 8_294_400 : Infinity)
-  const height = Math.sqrt(pixels / aspect)
-  const width = height * aspect
-  const scale = gpt ? Math.min(1, 3840 / Math.max(width, height)) : 1
-  const dimension = (n: number) => Math.max(16, Math.floor(n * scale / 16 + 1e-8) * 16)
-  const w = dimension(width), h = dimension(height)
-  return { image_size: { width: Math.min(w, limit * h), height: Math.min(h, limit * w) } }
+  return { image_size: imagePixelSize(ratio, resolution, model.startsWith('gpt-')) }
 }
 
 function referenceUrl(value: unknown): string {
@@ -74,7 +65,7 @@ export function createFalImageService(deps: Dependencies) {
       const size = deps.aspectRatioFromSize(String(body.size || '1024x1024'))
       const withMask = Boolean(body.maskUrl && inputs.length && (model.startsWith('gpt-') || model === nanoBanana3Model.id))
       if (model === nanoBanana3Model.id && body.maskUrl && !inputs.length) throw new FalQueueError('蒙版编辑需要一张原图。')
-      if (body.background !== undefined && (body.background !== 'transparent' || model !== nanoBanana3Model.id)) {
+      if (body.background !== undefined && (body.background !== 'transparent' || !supportsTransparentPng('fal', model))) {
         throw new FalQueueError('当前模型不支持所选背景模式。')
       }
       const work = body.workSize as PixelSize | undefined

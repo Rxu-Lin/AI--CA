@@ -1,6 +1,12 @@
 import { nanoBanana3Model } from './falImageModels.ts'
 
-export type FillProvider = 'apimart' | 'fal'
+export type SplitProvider = keyof typeof splitLayerLimits
+export type FillProvider = SplitProvider | 'openai'
+// Counts include the background plate.
+export const splitLayerLimits = {
+  apimart: { min: 2, max: 7 },
+  fal: { min: 3, max: 6 },
+} as const
 export type FillSelection = { provider: FillProvider; model: string }
 export type ApiMartAccess = { endpoint: string; apiKey: string }
 export type LayerFillOptions = {
@@ -14,6 +20,7 @@ export type LayerFillOptions = {
 export type FillFrame = { width: number; height: number; x: number; y: number; contentWidth: number; contentHeight: number }
 
 export function usesNativeFillMask(provider: FillProvider, model: string) {
+  if (provider === 'openai') return true
   if (provider === 'fal') return model === nanoBanana3Model.id || model.startsWith('gpt-image-')
   return /^gpt-image-2\.6-(flare|sunburst)$/.test(model)
 }

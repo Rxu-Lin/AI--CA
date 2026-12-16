@@ -694,7 +694,8 @@
 }
 
 .generation-panel-settings.image-generation-toolbar {
-  grid-template-columns: 94px minmax(0, 1fr) 120px 74px 36px;
+  grid-template-columns: 90px minmax(0, 1fr) 120px 64px 36px;
+  gap: 8px;
   align-items: end;
 }
 
@@ -730,6 +731,14 @@
 .generation-panel .node-model-select {
   justify-content: flex-start;
   padding-right: 30px;
+}
+
+.image-generation-toolbar .node-model-select {
+  padding: 0 25px 0 8px;
+}
+
+.image-generation-toolbar .generation-model-setting .node-model-menu {
+  min-width: 224px;
 }
 
 .generation-panel .node-model-menu {
@@ -2892,6 +2901,22 @@
 .settings-grid .wide {
   grid-column: 1 / -1;
 }
+
+.openai-key > div,
+.openai-key a {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.openai-key > div { justify-content: space-between; }
+.openai-key a { color: #dedede; text-decoration: none; }
+.openai-key a:hover { text-decoration: underline; }
+.modal-foot:has(.openai-clear) { flex-wrap: wrap; gap: 8px; }
+.modal-foot:has(.openai-clear) p { flex: 1 1 220px; }
+.modal-foot button.openai-clear { background: transparent; color: var(--muted); }
 
 .api-mode-picker {
   position: relative;

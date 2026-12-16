@@ -63,6 +63,7 @@ for (const [model, textPath, editPath, limit] of pairs) {
       assert.equal(body.prompt, '产品摄影')
       assert.equal(body.output_format, 'png')
       assert.equal(body.num_images, 1)
+      assert.equal(body.background, undefined)
       assert.equal(body.apiKey, undefined)
       if (model.startsWith('gemini-') || model === nanoBanana3Model.id) {
         assert.equal(body.aspect_ratio, '16:9')
@@ -79,6 +80,24 @@ for (const [model, textPath, editPath, limit] of pairs) {
   })
 }
 
+test('fal GPT Image 2.6 sends transparent PNG to both text and reference endpoints', async () => {
+  for (const variant of ['flare', 'sunburst']) {
+    const { calls, service } = harness()
+    const values = { ...input, model: 'gpt-image-2.6-' + variant, background: 'transparent' }
+    await service('submit', values)
+    await service('submit', { ...values, referenceImageUrls: refs })
+    assert.deepEqual(calls.map(c => c.url), ['text-to-image', 'edit'].map(op => 'https://queue.fal.run/openai/gpt-image-2.6/' + variant + '/' + op))
+    for (const { body } of calls) {
+      assert.equal(body.background, 'transparent')
+      assert.equal(body.output_format, 'png')
+      assert.equal(body.output_compression, undefined)
+    }
+    assert.deepEqual(calls[1].body.image_urls, refs)
+    await assert.rejects(service('submit', { ...values, background: 'invalid' }), /背景模式/)
+    assert.equal(calls.length, 2)
+  }
+})
+
 test('Nano Banana 3 transparent PNG and mask use native schema and retain the default background otherwise', async () => {
   const { calls, service } = harness()
   const base = { ...input, model: nanoBanana3Model.id, imageSize: undefined }
@@ -89,7 +108,7 @@ test('Nano Banana 3 transparent PNG and mask use native schema and retain the de
   assert.deepEqual(calls[1].body, { ...calls[0].body, aspect_ratio: '21:9', image_urls: [refs[0]], mask_url: refs[1] })
   assert.equal(calls[2].body.background, undefined)
   assert.equal(calls[2].body.mask_url, undefined)
-  await assert.rejects(service('submit', { ...input, background: 'transparent' }), /背景模式/)
+  await assert.rejects(service('submit', { ...input, model: 'seedream-5-5', background: 'transparent' }), /背景模式/)
   await assert.rejects(service('submit', { ...base, maskUrl: refs[1] }), /原图/)
   assert.equal(calls.length, 3)
 })

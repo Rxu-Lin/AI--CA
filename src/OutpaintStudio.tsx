@@ -10,7 +10,7 @@ export type OutpaintSession = {
   ownerId: string; resultId?: string; sourceUrl: string; previewUrl: string; source: PixelSize
   initial: OutpaintSettings; previous?: { url: string; insets: OutpaintInsets }
 }
-const providerLabels = { apimart: 'API Mart', fal: 'fal', mock: '本地模拟' }
+const providerLabels = { apimart: 'API Mart', openai: 'OpenAI', fal: 'fal', mock: '本地模拟' }
 const grips = ['top', 'right', 'bottom', 'left', 'top-left', 'top-right', 'bottom-left', 'bottom-right']
 const anchors = ['左上', '上', '右上', '左', '中心', '右', '左下', '下', '右下']
 function Pixels({ label, value, min = 0, onChange }: { label: string; value: number; min?: number; onChange: (v: number) => void }) {
@@ -41,8 +41,8 @@ export default function OutpaintStudio({ session, currentMode, currentModel, onC
   const side = sameLayout && draft.side && insets[draft.side] ? draft.side : undefined
   const protectedArea = protectedRect(source, insets, side)
   const error = geometryError(source, insets)
-  const providerOptions: OutpaintProvider[] = ['apimart', 'fal']
-  if (currentMode !== 'apimart' && currentMode !== 'fal') providerOptions.push(currentMode)
+  const providerOptions: OutpaintProvider[] = ['apimart', 'openai', 'fal']
+  if (currentMode === 'mock') providerOptions.push(currentMode)
   useLayoutEffect(() => {
     const el = stage.current
     if (!el) return
@@ -133,8 +133,8 @@ export default function OutpaintStudio({ session, currentMode, currentModel, onC
               onChange={v => setDraft(d => ({ ...d, side: v === 'all' ? undefined : v as OutpaintSide }))}/></section>}
           <section className="upscale-field"><label>生成服务</label>
             <GenerationSelect label="生成服务" menuLabel="选择生成服务" value={draft.provider} options={providerOptions.map(value => ({ value, label: providerLabels[value] }))}
-              onChange={v => setDraft(d => ({ ...d, provider: v as OutpaintProvider, model: v === 'apimart' || v === 'fal' ? flareModel : currentModel }))}/>
-            {(draft.provider === 'apimart' || draft.provider === 'fal') && <GenerationSelect label="扩图模型" menuLabel="选择扩图模型" value={draft.model}
+              onChange={v => setDraft(d => ({ ...d, provider: v as OutpaintProvider, model: v === 'mock' ? currentModel : flareModel }))}/>
+            {draft.provider !== 'mock' && <GenerationSelect label="扩图模型" menuLabel="选择扩图模型" value={draft.model}
               options={[{ value: flareModel, label: 'GPT Image 2.6 Flare' }, { value: 'gpt-image-2.6-sunburst', label: 'GPT Image 2.6 Sunburst' }]}
               onChange={model => setDraft(d => ({ ...d, model }))}/>}</section>
           <label className="outpaint-description">扩展描述 <span>可选</span><textarea value={draft.prompt} rows={3} placeholder="自然延续背景，或描述新增区域的内容" onChange={e => setDraft(d => ({ ...d, prompt: e.target.value }))}/></label>

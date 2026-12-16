@@ -1,3 +1,5 @@
+import { openAIModelIds } from './openAIImages.ts'
+
 export const nanoDecompositionModel = 'google/nano-banana-3/layer-decomposition'
 export const nanoBanana3Model = {
   id: 'google/nano-banana-3',
@@ -7,6 +9,26 @@ export const nanoBanana3Model = {
   defaultResolution: '2K',
   maxReferenceImages: 14,
 } as const
+
+export const apiMartNanoBanana3Model = {
+  ...nanoBanana3Model,
+  id: 'gemini-nano-banana-3',
+  resolutions: [...nanoBanana3Model.resolutions, '8K'],
+} as const
+
+export function supportsTransparentPng(provider: string | undefined, model: string) {
+  if (provider === 'openai') return openAIModelIds.some(id => id === model)
+  if (provider !== 'fal' && provider !== 'apimart') return false
+  return model === 'gpt-image-2.6-flare' || model === 'gpt-image-2.6-sunburst' ||
+    model === (provider === 'fal' ? nanoBanana3Model.id : apiMartNanoBanana3Model.id)
+}
+
+export function imageModelForProvider(id: string, provider: string) {
+  if (id === 'gpt-image-2.6') return 'gpt-image-2.6-flare'
+  if (provider === 'fal' && id === apiMartNanoBanana3Model.id) return nanoBanana3Model.id
+  if (provider === 'apimart' && id === nanoBanana3Model.id) return apiMartNanoBanana3Model.id
+  return id
+}
 
 export function nearestFalAspectRatio(width: number, height: number, ratios: readonly string[]) {
   const distance = (option: string) => {

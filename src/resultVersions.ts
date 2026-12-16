@@ -1,4 +1,7 @@
+import type { SeedanceJob } from './seedance'
+
 export type GenerationRecord = {
+  seedance?: SeedanceJob
   id: string
   prompt: string
   reversePrompt?: string
@@ -12,7 +15,7 @@ export type GenerationRecord = {
   status: '成功' | '失败'
 }
 
-export type ResultVersion = Pick<GenerationRecord, 'prompt' | 'reversePrompt' | 'model' | 'size' | 'createdAt' | 'videoDurationSeconds'> & {
+export type ResultVersion = Pick<GenerationRecord, 'prompt' | 'reversePrompt' | 'model' | 'size' | 'createdAt' | 'videoDurationSeconds' | 'seedance'> & {
   type: 'image' | 'video'
   url: string
 }
@@ -25,7 +28,7 @@ type ResultNode = {
   data: {
     kind: string; status?: string; imageUrl?: string; videoUrl?: string; outputVersion?: number
     prompt?: string; generationPrompt?: string; model?: string; size?: string; createdAt?: string
-    videoDurationSeconds?: number; videoDuration?: number
+    videoDurationSeconds?: number; videoDuration?: number; seedance?: SeedanceJob
   }
 }
 
@@ -40,7 +43,7 @@ function versionFromRecord(record: GenerationRecord): ResultVersion | undefined 
   const url = type === 'video' ? record.videoUrl : record.imageUrl
   if (typeof url !== 'string' || !url) return
   const { prompt, model, size, createdAt, videoDurationSeconds, reversePrompt } = record
-  return { type, url, prompt, model, size, createdAt, videoDurationSeconds, reversePrompt }
+  return { type, url, prompt, model, size, createdAt, videoDurationSeconds, reversePrompt, ...(record.seedance && { seedance: record.seedance }) }
 }
 
 function recordFromNode({ id, data }: ResultNode): GenerationRecord | undefined {
@@ -50,7 +53,7 @@ function recordFromNode({ id, data }: ResultNode): GenerationRecord | undefined 
     id, status: '成功', mediaType: type, prompt: data.generationPrompt ?? data.prompt ?? '',
     model: data.model ?? '', size: data.size ?? '', createdAt: data.createdAt ?? '',
     ...(type === 'video'
-      ? { videoUrl: data.videoUrl, videoDurationSeconds: data.videoDurationSeconds ?? data.videoDuration }
+      ? { seedance: data.seedance, videoUrl: data.videoUrl, videoDurationSeconds: data.videoDurationSeconds ?? data.videoDuration }
       : { imageUrl: data.imageUrl }),
   }
 }
@@ -147,7 +150,7 @@ export function versionsAfterDeletion(versions: NodeResultVersions, index: numbe
 
 export function versionMedia(version: ResultVersion) {
   return version.type === 'video'
-    ? { videoUrl: version.url, videoDurationSeconds: version.videoDurationSeconds }
+    ? { videoUrl: version.url, videoDurationSeconds: version.videoDurationSeconds, seedance: version.seedance }
     : { imageUrl: version.url }
 }
 

@@ -169,6 +169,10 @@ test('API Mart fills keep their own model, references, credentials and task id',
     await assert.rejects(h.service.martSubmit({ ...base, model, ...extra }), error => error.statusCode === 400)
   }
   assert.equal(jobs.length, 2); assert.equal(h.calls.length, 0)
+  const repair = { ...base, model: 'gpt-image-2.6-flare', task: 'layer' }
+  await h.service.martSubmit(repair)
+  await h.service.martSubmit({ ...repair, background: 'opaque' })
+  assert.deepEqual(jobs.map(j => j.cfg.background), [undefined, undefined, 'transparent', undefined])
 })
 
 test('native and reference-guided edits align the padded mask and preserve the original PSD canvas', async () => {
@@ -268,6 +272,13 @@ test('single-layer repair preserves every unselected pixel and leaves the source
   assert.deepEqual(rgba(await rasterLayerCanvas(restored, element.id)), original)
   assert.equal(restored.layers.find(layer => layer.id === element.id).name, '已改名', 'undo only restores pixels, preserving later naming edits')
   assert.equal(restored.fillUndo, undefined)
+  const placed = { ...doc, layers: doc.layers.map(layer => layer.id === element.id ? { ...layer, transform: { x: 2, y: 3, scale: 1.25 } } : layer) }
+  const fixed = await patchRasterLayer(placed, element.id, selectionUrl, generatedUrl)
+  const repaired = fixed.layers.find(layer => layer.id === element.id)
+  assert.equal(repaired.transform, undefined, 'the repaired full-canvas image already contains its original placement')
+  assert.deepEqual(rgba(await rasterLayerCanvas(undoLayerFill(fixed), element.id)), rgba(await rasterLayerCanvas(placed, element.id)))
+  repaired.transform = { x: -4, y: 1, scale: 1.5 }
+  assert.deepEqual(undoLayerFill(fixed).layers.find(layer => layer.id === element.id).transform, { x: -1, y: 5.5, scale: 1.875 })
   await assert.rejects(patchRasterLayer(doc, element.id, selectionUrl, createCanvas(100, 10).toDataURL('image/png')), /比例/)
 })
 test('precision PSD preserves independent background patch, original-size layers and transparency', async () => {
@@ -277,8 +288,8 @@ test('precision PSD preserves independent background patch, original-size layers
   for (const layer of doc.layers) bitmaps.set(layer.id, await rasterLayerCanvas(doc, layer.id))
   const psd = readPsd(writePsd(buildLayerPsd(doc, await renderLayerDocument(doc), bitmaps)), { useImageData: true })
   assert.equal(psd.width, width); assert.equal(psd.height, height)
-  assert.deepEqual(psd.children.map(layer => layer.name), ['产品 Logo 原像素', '背景 · 原图像素', '背景补全'])
-  assert.equal(psd.children[0].imageData.data[3], 0)
+  assert.deepEqual(psd.children.map(layer => layer.name), ['背景补全', '背景 · 原图像素', '产品 Logo 原像素'])
+  assert.equal(psd.children[2].imageData.data[3], 0)
   assert.deepEqual(psd.imageData.data, pixels.data)
 })
 test('draft checkpoints package every mask and task input; original request id survives restore', async () => {

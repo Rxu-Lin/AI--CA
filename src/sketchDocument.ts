@@ -1,5 +1,5 @@
 export type SketchPoint = { x: number; y: number }
-export type SketchResolution = '1K' | '1.5K' | '2K' | '3K' | '4K'
+export type SketchResolution = '1K' | '1.5K' | '2K' | '3K' | '4K' | '8K'
 export type SketchTool = 'select' | 'pen' | 'eraser' | 'rect' | 'ellipse' | 'text' | 'pan'
 export type SketchElement = {
   id: string

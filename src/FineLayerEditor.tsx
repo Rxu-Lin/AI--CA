@@ -8,7 +8,7 @@ import { cacheLayerImage, collectFineTask, layerRequest, prepareNanoLayerInput, 
 import { canvasPixels, createFineDocument, emptyFineDraft, extractFineElement, hasTransparentPixels, imageCanvas, maskCanvas, patchRasterLayer, rasterLayerCanvas, readMask, prepareFillInputs, unionElementMasks, type FineLayerDraft, type FineTask } from './fineLayerDocument'
 import { imageAsDataUrl } from './imageDownload'
 import type { FillProvider, LayerFillOptions } from './layerFill'
-import { nanoBanana3Model, nearestFalAspectRatio } from './falImageModels'
+import { imageModelForProvider, nanoBanana3Model, nearestFalAspectRatio, supportsTransparentPng } from './falImageModels'
 
 type Tool = 'include' | 'exclude' | 'box' | 'brush' | 'erase'
 type Props = {
@@ -55,13 +55,14 @@ export default function FineLayerEditor(props: Props) {
 
   const service = props.fill.services.find(item => item.value === (draft.provider ?? 'fal')) ?? props.fill.services[0]
   const selectedModel = service.models.find(item => item.id === draft.model) ?? service.models[0]
-  const pendingReady = draft.pending?.resultImageUrl || (draft.pending?.provider === 'apimart'
-    ? props.fill.services.find(item => item.value === 'apimart')?.ready : props.ready)
+  const pendingReady = draft.pending?.resultImageUrl ||
+    props.fill.services.find(item => item.value === (draft.pending?.provider ?? 'fal'))?.ready
 
   function changeProvider(value: string) {
     const next = props.fill.services.find(item => item.value === value)
     if (!next) return
-    const model = next.models.find(item => item.id === selectedModel?.id) ?? next.models[0]
+    const modelId = imageModelForProvider(selectedModel?.id ?? '', next.value)
+    const model = next.models.find(item => item.id === modelId) ?? next.models[0]
     if (!model) return
     setError('')
     change({ ...draftRef.current, provider: next.value, model: model.id })
@@ -288,7 +289,7 @@ export default function FineLayerEditor(props: Props) {
       const kind = repair ? 'layer' : 'background'
       const receipt = await submitFineFill(choice, props.fill.apiMart, {
         imageUrl: inputs.imageUrl, maskUrl: inputs.maskUrl, size: inputs.size, task: kind, prompt: snapshot.fillPrompt,
-        ...(choice.model === nanoBanana3Model.id && repair && source.opaque && { background: 'opaque' }),
+        ...(repair && source.opaque && supportsTransparentPng(choice.provider, choice.model) && { background: 'opaque' }),
       }, signal)
       const task: FineTask = { ...choice, requestId: receipt.requestId, resultImageUrl: receipt.imageUrl, kind, imageUrl, maskUrl, frame: inputs.frame,
         ...(repair ? { document: props.document, targetLayerId: snapshot.targetLayerId } : {}),
