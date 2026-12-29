@@ -46,10 +46,6 @@
 .canvas-app :is(.prompt-library-panel,
   .node-model-menu, .multi-angle-model-menu, .api-mode-menu, .canvas-context-menu) { border-radius: 16px; }
 .canvas-app :is(.header-actions, .selection-toolbar, .image-context-actions) { border-radius: 13px; }
-.canvas-app :is(.workflow-node.selected, .floating-prompt-control:focus-within) {
-  --glass-edge: var(--glass-edge-active);
-  box-shadow: var(--glass-shadow), 0 0 0 1px #ffffff14;
-}
 
 /* Let the enclosing sheet supply its continuous matte surface. */
 .canvas-app :is(.model3d-head, .model3d-foot, .element-edit-head, .element-edit-foot) {

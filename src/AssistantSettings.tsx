@@ -10,12 +10,13 @@ type Props = {
   provider: Provider
   onProviderChange: (value: Provider) => void
   openAIReady: boolean
+  openAINotice: string
   martReady: boolean
   onConfigure: (provider: Provider) => void
   onClose: () => void
 }
 
-export default function AssistantSettings({ provider, onProviderChange, openAIReady, martReady, onConfigure, onClose }: Props) {
+export default function AssistantSettings({ provider, onProviderChange, openAIReady, openAINotice, martReady, onConfigure, onClose }: Props) {
   const name = provider === 'openai' ? 'OpenAI' : 'API Mart'
   const ready = provider === 'openai' ? openAIReady : martReady
 
@@ -36,7 +37,7 @@ export default function AssistantSettings({ provider, onProviderChange, openAIRe
       </div>
       <div className="assistant-service-key">
         <span role="status"><KeyRound size={14} aria-hidden="true" />
-          {ready ? `使用现有的 ${name} 密钥` : `尚未配置 ${name} 密钥`}
+          {provider === 'openai' && openAINotice ? 'OpenAI ' + openAINotice : ready ? `使用现有的 ${name} 密钥` : `尚未配置 ${name} 密钥`}
         </span>
         <button type="button" onClick={() => onConfigure(provider)}>
           {ready ? '管理密钥' : '配置密钥'}<ChevronRight size={14} aria-hidden="true" />

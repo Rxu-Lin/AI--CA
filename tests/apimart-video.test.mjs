@@ -29,7 +29,7 @@ function harness(responses = [submitted, completed], byteSizes = {}) {
   let sequence = 0
   const context = contextFrom('../vite.config.ts', [
     'UpstreamHttpError', 'requestApiMartVideo', 'prepareMuseVideoReferenceImages', 'prepareVideoReferences',
-    'proxyVideoGeneration', 'referenceImageUrlsFromBody',
+    'proxyVideoGeneration', 'proxyVideoStatus', 'referenceImageUrlsFromBody',
     'apiMartVideoEndpoint', 'apiMartSiblingEndpoint', 'aspectRatioFromSize', 'apiMartTaskEndpoint',
     'apiMartTaskId', 'apiMartTaskData', 'apiMartTaskStatus', 'apiMartTaskError', 'apiMartVideoUrl',
     'postJson', 'getJson', 'parseJsonLikeResponse', 'httpFailureMessage', 'knownErrorText', 'stringValue', 'compactJson',
@@ -58,6 +58,24 @@ function harness(responses = [submitted, completed], byteSizes = {}) {
   })
   return { context, calls, waits, downloads, uploads, run: (overrides = {}, images = [], videos = [], prompt = '镜头缓慢推进') => context.requestApiMartVideo({ ...config, ...overrides }, prompt, images, videos) }
 }
+
+test('all standard video models can obtain a receipt and query without a second billable request', async () => {
+  for (const videoModel of ['happywan-prime', 'muse-video-ext', 'MiniMax-H3', 'seedance-2.0']) {
+    const h = harness([submitted, { data: { status: 'processing' } }, completed])
+    const profile = { ...config, videoModel }
+    const { requestId } = await h.context.proxyVideoGeneration({ config: profile, prompt: '镜头缓慢推进', submitOnly: true })
+    assert.equal(requestId, 'muse-task')
+    assert.equal(h.calls.length, 1)
+    const status = () => h.context.proxyVideoStatus({ config: profile, requestId })
+    assert.equal((await status()).status, 'pending')
+    assert.equal((await status()).videoUrl, 'https://example.com/result.mp4')
+    assert.deepEqual(h.calls.map(call => call.method), ['POST', 'GET', 'GET'])
+    assert.ok(h.calls.slice(1).every(call => call.endpoint.includes('/v1/tasks/muse-task')))
+    await assert.rejects(h.context.proxyVideoStatus({ config: profile, requestId: '../invalid' }), /任务编号/)
+    await assert.rejects(h.context.proxyVideoStatus({ config: { ...profile, videoModel: 'seedance-2.5' }, requestId }), /视频模型/)
+    assert.equal(h.calls.length, 3)
+  }
+})
 
 test('Muse sends the documented fixed spec, aspect_ratio and unique idempotency key', async () => {
   const h = harness()

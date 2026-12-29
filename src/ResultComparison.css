@@ -1,0 +1,176 @@
+/* The comparison lives in the same native modal as single-result preview. */
+.result-preview-toolbar:has(.result-preview-compare) {
+  min-width: min(448px, var(--available-width));
+  grid-template-columns: minmax(74px, 1fr) minmax(0, max-content) minmax(74px, 1fr);
+}
+
+.result-preview-toolbar .result-preview-compare {
+  grid-area: 1 / 1;
+  justify-self: start;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 66px;
+  height: 36px;
+  white-space: nowrap;
+  padding: 0;
+  border: 1px solid #ffffff38;
+  border-radius: 12px;
+  background: #171717ed;
+  color: #eee;
+  font: inherit;
+  font-size: 13px;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.result-media-preview.comparing {
+  width: var(--available-width);
+  height: var(--available-height);
+  border-radius: 20px;
+  overflow: hidden;
+  background: var(--glass-mist), var(--glass-fill);
+  color: #eeeeee;
+}
+
+.result-comparison {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 14px;
+  height: 100%;
+  padding: 14px 16px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.result-comparison > header {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+}
+
+.result-comparison :is(h2, label, .comparison-zoom, .comparison-exit, .comparison-transport) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.result-comparison h2 {
+  font-size: 15px;
+  margin: 0;
+  font-weight: 600;
+}
+
+.result-comparison :is(button, select) {
+  display: grid;
+  place-items: center;
+  height: 34px;
+  padding: 0 10px;
+  font: inherit;
+  color: inherit;
+  background: #ffffff09;
+  border: 1px solid #ffffff24;
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.result-comparison button:has(svg) { width: 34px; padding: 0; }
+.result-comparison button:disabled { opacity: .35; cursor: default; }
+.result-preview-compare:hover, .result-comparison button:enabled:hover { background-color: #3b3b3b; }
+.comparison-exit { justify-self: end; }
+
+.comparison-zoom {
+  padding: 2px;
+  border: 1px solid #ffffff21;
+  border-radius: 12px;
+  background: #0003;
+}
+
+.comparison-zoom span { min-width: 42px; text-align: center; }
+.comparison-zoom button:has(svg) { width: 30px; height: 30px; border: 0; border-radius: 8px; background: transparent; }
+
+.comparison-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.comparison-panel {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.comparison-panel label { min-width: 0; margin: 0 3px; }
+.comparison-panel label b { color: #ccc; min-width: 15px; text-align: center; }
+.comparison-panel select {
+  display: block;
+  max-width: calc(100% - 24px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background-color: #232323;
+  color-scheme: dark;
+}
+.comparison-panel option { background: #222; color: #eee; }
+
+.comparison-stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+  container-type: size;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #0f0f0f;
+  isolation: isolate;
+  user-select: none;
+  touch-action: none;
+  cursor: zoom-in;
+}
+
+.comparison-stage.zoomed { cursor: grab; }
+.comparison-stage.zoomed:active { cursor: grabbing; }
+.comparison-stage :is(img, video) {
+  display: block;
+  grid-area: 1/1;
+  pointer-events: none;
+  height: auto;
+}
+
+.comparison-stage img {
+  background: repeating-conic-gradient(#232323 0% 25%, #303030 0% 50%) 0 0 / 20px 20px;
+}
+
+.comparison-stage span {
+  position: absolute;
+  text-align: center;
+  padding: 12px;
+  color: #cfcfcf;
+}
+
+.comparison-stage small {
+  position: absolute;
+  bottom: 10px;
+  left: 10px;
+  padding: 4px 8px;
+  border: 1px solid #ffffff1c;
+  border-radius: 7px;
+  background: #121212bf;
+  color: #eee;
+  pointer-events: none;
+}
+
+.result-comparison > p { color: #aaa; margin: 0; font-size: 12px; text-align: center; }
+.comparison-transport { justify-self: center; width: min(100%, 720px); }
+.comparison-transport .unified-range { flex: 1; min-width: 40px; }
+.comparison-transport small { color: #b9b9b9; }
+
+@media (max-width: 680px) {
+  .result-comparison { padding: 10px; gap: 8px; }
+  .result-comparison > header { grid-template-columns: 1fr auto; }
+  .result-comparison h2, .comparison-transport small { display: none; }
+  .result-comparison .comparison-zoom { gap: 2px; justify-self: start; }
+  .comparison-pair { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); }
+}

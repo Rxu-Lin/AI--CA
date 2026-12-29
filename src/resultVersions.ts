@@ -1,6 +1,23 @@
-import type { SeedanceJob } from './seedance'
+import type { SeedanceJob } from './seedance.ts'
+import type { VideoResolutionTier } from './apiMartVideoModels.ts'
+
+// Persist only explicit generation parameters, never credentials, request bodies or media URLs.
+export type GenerationRecipe = {
+  id: string
+  provider: 'apimart' | 'fal' | 'openai' | 'mock'
+  imageSize?: '1K' | '1.5K' | '2K' | '3K' | '4K' | '8K'
+  followReferenceSize?: boolean
+  transparentBackground?: boolean
+  lightDirection?: { enabled: boolean; x: number; y: number }
+  videoResolution?: VideoResolutionTier
+  videoDuration?: number
+  seedanceDraft?: boolean
+  inputs: { kind: 'image' | 'video'; nodeId: string; revision: string; version?: number }[]
+  promptMentions?: { kind: 'image' | 'video'; token: string; nodeId: string; label: string }[]
+}
 
 export type GenerationRecord = {
+  recipe?: GenerationRecipe
   seedance?: SeedanceJob
   id: string
   prompt: string
@@ -15,13 +32,13 @@ export type GenerationRecord = {
   status: '成功' | '失败'
 }
 
-export type ResultVersion = Pick<GenerationRecord, 'prompt' | 'reversePrompt' | 'model' | 'size' | 'createdAt' | 'videoDurationSeconds' | 'seedance'> & {
+export type ResultVersion = Pick<GenerationRecord, 'prompt' | 'reversePrompt' | 'model' | 'size' | 'createdAt' | 'videoDurationSeconds' | 'seedance' | 'recipe'> & {
   type: 'image' | 'video'
   url: string
 }
 
-export type NodeResultVersions = { items: ResultVersion[]; outputIndex: number; viewedIndex: number }
-export type VersionChoice = { index: number; count: number }
+export type NodeResultVersions = { items: ResultVersion[]; outputIndex: number; viewedIndex: number; inspectPrompt?: boolean }
+export type VersionChoice = { index: number; count: number; inspectPrompt?: boolean }
 
 type ResultNode = {
   id: string
@@ -37,13 +54,28 @@ function resultType(kind: string) {
   if (kind === 'image' || kind === 'outpaint' || kind === 'repaint') return 'image'
 }
 
+function savedRecipe(value?: GenerationRecipe) {
+  // Older projects and incomplete imports can still supply the prompt and media.
+  if (!value || typeof value.id !== 'string' || !value.id ||
+      !['apimart', 'fal', 'openai', 'mock'].includes(value.provider)) return
+  if (!Array.isArray(value.inputs) || !value.inputs.every(input => input &&
+    (input.kind === 'image' || input.kind === 'video') && typeof input.nodeId === 'string' &&
+    typeof input.revision === 'string')) return
+  if (value.promptMentions !== undefined && (!Array.isArray(value.promptMentions) ||
+    !value.promptMentions.every(mention => mention && typeof mention.token === 'string' && !!mention.token &&
+      typeof mention.nodeId === 'string' && typeof mention.label === 'string'))) return
+  return value
+}
+
 function versionFromRecord(record: GenerationRecord): ResultVersion | undefined {
   if (record?.status !== '成功') return
   const type = record.mediaType ?? (record.videoUrl ? 'video' : 'image')
   const url = type === 'video' ? record.videoUrl : record.imageUrl
   if (typeof url !== 'string' || !url) return
   const { prompt, model, size, createdAt, videoDurationSeconds, reversePrompt } = record
-  return { type, url, prompt, model, size, createdAt, videoDurationSeconds, reversePrompt, ...(record.seedance && { seedance: record.seedance }) }
+  const recipe = savedRecipe(record.recipe ?? record.seedance?.recipe)
+  return { type, url, prompt, model, size, createdAt, videoDurationSeconds, reversePrompt,
+    ...(record.seedance && { seedance: record.seedance }), ...(recipe && { recipe }) }
 }
 
 function recordFromNode({ id, data }: ResultNode): GenerationRecord | undefined {
@@ -110,9 +142,11 @@ export function nodeResultVersions(node: ResultNode, groups: Map<string, ResultV
     }
   }
   if (!items.length) return
-  const viewedIndex = choice?.count === items.length && items[choice.index] ? choice.index : outputIndex
+  const validChoice = choice?.count === items.length && items[choice.index] ? choice : undefined
+  const viewedIndex = validChoice?.index ?? outputIndex
   if (clearedOutpaint) outputIndex = -1
-  return { items, outputIndex, viewedIndex }
+  // A successful new run resets the view. Promoting a version alone keeps its prompt visible.
+  return { items, outputIndex, viewedIndex, ...(validChoice?.inspectPrompt && { inspectPrompt: true }) }
 }
 
 /** Match the picker's chronological numbering even when two runs share a URL and timestamp. */
@@ -145,7 +179,8 @@ export function versionsAfterDeletion(versions: NodeResultVersions, index: numbe
   const viewedIndex = versions.viewedIndex === index
     ? (outputIndex >= 0 ? outputIndex : items.length - 1)
     : shifted(versions.viewedIndex)
-  return { items, outputIndex, viewedIndex }
+  return { items, outputIndex, viewedIndex,
+    ...(versions.inspectPrompt && versions.viewedIndex !== index && { inspectPrompt: true }) }
 }
 
 export function versionMedia(version: ResultVersion) {

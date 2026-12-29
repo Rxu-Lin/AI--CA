@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from 'react'
 import { ChevronDown } from 'lucide-react'
 
 type GenerationSelectProps = {
@@ -17,10 +17,11 @@ type GenerationSelectProps = {
   disabled?: boolean
   onChange: (value: string) => void
   onOpen?: () => void
+  menuRef?: Ref<HTMLDivElement>
 }
 
 /** Shared dark dropdown for model, aspect ratio and output resolution. */
-export default function GenerationSelect({ label, menuLabel, value, options, optionActions = [], fallbackLabel, disabled, onChange, onOpen }: GenerationSelectProps) {
+export default function GenerationSelect({ label, menuLabel, value, options, optionActions = [], fallbackLabel, disabled, onChange, onOpen, menuRef }: GenerationSelectProps) {
   const menuId = useId()
   const pickerRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -139,7 +140,7 @@ export default function GenerationSelect({ label, menuLabel, value, options, opt
         <ChevronDown size={14} aria-hidden="true" />
       </button>
       {expanded && (
-        <div id={menuId} className="node-model-menu" role={hasActions ? 'grid' : 'listbox'} aria-label={menuLabel}>
+        <div ref={menuRef} id={menuId} className="node-model-menu" role={hasActions ? 'grid' : 'listbox'} aria-label={menuLabel}>
           {options.map((option, index) => {
             const optionId = `${menuId}-option-${index}`
             const selected = option.value === value

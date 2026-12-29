@@ -1,5 +1,7 @@
 import test from 'node:test'
 import { openAIModelIds } from '../src/openAIImages.ts'
+import * as recovery from '../src/generationTaskRecovery.ts'
+import { imageGenerationRecipe, resolveRecipeInputs, videoGenerationRecipe } from '../src/generationRecipe.ts'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
@@ -33,6 +35,7 @@ function helpers(names, dependencies = {}) {
   visit(ast)
   assert.equal(functions.length, names.length)
   const context = vm.createContext({ require, exports: {}, generationPromptText, videoCanvasSize, ...versionsModule.exports,
+    ...recovery, imageGenerationRecipe, resolveRecipeInputs, videoGenerationRecipe,
     imageModelForProvider, apiMartNanoBanana3Model, nearestFalAspectRatio, supportsTransparentPng, ...dependencies })
   vm.runInContext(compile(functions.join('\n')), context)
   return context
@@ -98,10 +101,11 @@ test('@ references belong to the current generation node and follow port order',
 
 function generationHarness(kind, prompt) {
   const requests = []
-  const context = helpers([...inputHelpers, 'generateImageInNode', 'generateVideoInNode', 'useVersionAsOutput',
+  const context = helpers([...inputHelpers, 'generateImageInNode', 'executeImageJob', 'generateVideoInNode', 'executeMartVideoJob', 'useVersionAsOutput',
     'referenceSizeInputUrl', 'referenceRequestSize', 'nodeImageConfig', 'providerImageModels'], {
     ...inputDependencies,
     versionsByNode: new Map(), generationProjectRef: { current: 0 },
+    imageRuns: { current: new Map() }, videoRuns: { current: new Map() }, AbortController,
     nodes: [node('output', kind, { prompt, size: '1024x1024' })], edges: [], history: [],
     apiConfig: { mode: kind === 'video' ? 'apimart' : 'mock', model: 'mock-image', videoModel: 'test-video', imageSize: '1K', size: '1024x1024' },
     defaultApiConfig: { size: '1024x1024' },
@@ -182,6 +186,8 @@ test('a canvas can run mixed image providers and serialize each node without cop
   const saved = plain(context.nodes.map(cleanNode))
   assert.deepEqual(saved.map(n => n.data.imageProvider), ['fal', 'apimart'])
   assert.ok(saved.every(n => !('apiKey' in n.data) && !('endpoint' in n.data) && n.data.status === 'done'))
+  assert.deepEqual(plain(context.history.map(item => item.recipe.provider)), ['apimart', 'fal'])
+  assert.doesNotMatch(JSON.stringify(context.history), /test-mart-key|apiKey|endpoint/)
 })
 
 test('a fal node keeps the saved transparent PNG choice but omits it for unsupported models', async () => {
@@ -377,7 +383,8 @@ test('HappyWan canvas uses numbered media in port order, accepts media alone, an
   assert.equal(requests[0][0], '图2 跟随 视频1，保留 图1')
   assert.equal(requests[0][1].videoModel, 'happywan-prime')
   assert.equal(requests[0][1].size, '2016x864')
-  assert.deepEqual(plain(requests[0].slice(2)), [['/a.png', '/b.png'], ['/clip.mp4']])
+  assert.deepEqual(plain(requests[0].slice(2, 4)), [['/a.png', '/b.png'], ['/clip.mp4']])
+  assert.equal(typeof requests[0][4].accepted, 'function')
   assert.equal(context.history[0].model, 'happywan-prime')
   context.nodes[0].data.prompt = ''
   await context.generateVideoInNode('output')
@@ -432,7 +439,7 @@ for (const kind of ['image', 'video']) {
     context.versionsByNode.set('output', versions(choice))
     context.useVersionAsOutput('output')
     assert.equal(versions().outputIndex, 0)
-    context[request] = async () => { throw new Error('任务失败') }
+    context[request] = async () => { throw Object.assign(new Error('任务失败'), { status: 422 }) }
     await generate('output')
     assert.equal(versions().items.length, 2)
     assert.equal(context.nodes[0].data[field], '/original')
@@ -506,6 +513,108 @@ test('version numbers survive duplicate media and exclude other nodes, failures 
   assert.equal(versions.viewedIndex, 0)
   delete output.data.outputVersion
   assert.equal(nodeResultVersions(output, indexResultVersions(history)).outputIndex, 1)
+})
+
+function reuseHarness(nodes, history) {
+  const versions = indexResultVersions(history)
+  let counter = 0
+  const ctx = helpers(['reuseVersion', 'nodeImageConfig', 'providerImageModels', 'normalizeLightDirection',
+    'findFreeWorkflowNodePosition', 'getAbsoluteNodePosition', 'getWorkflowNodeSize', 'numericNodeDimension',
+    'referenceFramePixels', 'mediaCardWidth', 'parseImageSize', 'findApiMartVideoModel'], {
+    nodes, edges: [], versionsByNode: new Map(nodes.map(n => [n.id, nodeResultVersions(n, versions)])),
+    apiConfig: { mode: 'apimart', imageSize: '1K', size: '1024x1024', apiKey: 'never-copy-this' },
+    defaultApiConfig: { mode: 'mock', imageSize: '1K', model: 'local-simulated', size: '1024x1024' },
+    defaultLightDirection: { x: 0, y: -1 }, apiModePreset: mode => ({ mode }),
+    apiModeOptions: ['apimart', 'fal', 'openai', 'mock'].map(value => ({ value })),
+    apiMartModels: [apiMartNanoBanana3Model], falImageModels: [nanoBanana3Model], openAIModels: [],
+    apiMartVideoModels, id: prefix => prefix + ++counter, markDirty() {},
+    setNodes: update => { ctx.nodes = update(ctx.nodes) }, setEdges: update => { ctx.edges = update(ctx.edges) },
+    setSelectedNodeId: id => { ctx.selected = id }, setToast: text => { ctx.toast = text },
+  })
+  ctx.reuseVersion('output', 0)
+  return ctx
+}
+
+test('a version restores actual reference order and settings, pinning a changed upstream output without a request', () => {
+  const first = node('one', 'image', { imageUrl: '/red.png', title: '产品' })
+  const second = node('two', 'reference', { imageUrl: 'data:image/png;base64,not-copied' })
+  const old = { id: first.id, status: '成功', imageUrl: '/red.png', createdAt: 'same',
+    recipe: { id: 'red', provider: 'fal', inputs: [] } }
+  const newer = { ...old, imageUrl: '/blue.png', recipe: { ...old.recipe, id: 'blue' } }
+  const group = nodeResultVersions(first, indexResultVersions([newer, old]), { index: 1, count: 2 })
+  const output = node('output', 'image', { imageUrl: '/generated.png', imageProvider: 'apimart',
+    transparentBackground: true, followReferenceSize: true, promptMentions: [
+      { token: '@Image1', nodeId: first.id, kind: 'image', label: '产品', previewUrl: 'never-copy-this' },
+    ] })
+  const lighting = { x: 0.6, y: -0.8, enabled: true }
+  const recipe = imageGenerationRecipe(output, 'fal', '2K', lighting, [{ sourceNode: first }, { sourceNode: second }], new Map([[first.id, group]]))
+  assert.equal(recipe.inputs[0].version, 1)
+  assert.doesNotMatch(JSON.stringify(recipe), /never-copy-this|not-copied|red\.png/)
+  const record = { id: output.id, imageUrl: output.data.imageUrl, model: nanoBanana3Model.id,
+    prompt: '保留 @Image1', size: '1920x1080', status: '成功', recipe }
+  first.data.imageUrl = '/blue.png'
+  const ctx = reuseHarness([first, second, output], plain([record, newer, old]))
+  const copy = ctx.nodes.at(-2), fresh = ctx.nodes.at(-1)
+  assert.equal(copy.data.imageUrl, '/red.png')
+  assert.equal(first.data.imageUrl, '/blue.png')
+  assert.equal(fresh.data.promptMentions[0].nodeId, copy.id)
+  assert.deepEqual(plain(ctx.edges.map(e => [e.source, e.targetHandle])), [[copy.id, 'image-1'], ['two', 'image-2']])
+  assert.equal(fresh.data.prompt, record.prompt)
+  assert.equal(fresh.data.imageSize, '2K')
+  assert.equal(fresh.data.size, '1920x1080')
+  assert.equal(fresh.data.imageProvider, 'fal')
+  assert.equal(fresh.data.transparentBackground, true)
+  assert.equal(fresh.data.followReferenceSize, true)
+  assert.deepEqual(plain(fresh.data.lightDirection), lighting)
+  assert.equal(fresh.data.status, 'idle')
+  assert.equal(fresh.data.imageUrl, undefined)
+  assert.equal(ctx.selected, fresh.id)
+  assert.doesNotMatch(JSON.stringify(fresh), /never-copy-this/)
+  assert.match(ctx.toast, /尚未运行/)
+  const missing = reuseHarness([first, second, output], [record, newer])
+  assert.equal(missing.edges.length, 0)
+  assert.match(missing.nodes.at(-1).data.error, /图片 1 V1 已失效/)
+  const legacy = [{ ...newer, recipe: undefined }, { ...old, recipe: undefined }]
+  const ambiguous = nodeResultVersions(first, indexResultVersions(legacy))
+  const uncertain = imageGenerationRecipe(output, 'fal', '2K', lighting, [{ sourceNode: first }], new Map([[first.id, ambiguous]]))
+  const afterDeletion = reuseHarness([first, output], [{ ...record, recipe: uncertain }, legacy[0]])
+  assert.equal(afterDeletion.edges.length, 0)
+  assert.match(afterDeletion.toast, /图片 1 V2 已失效/)
+})
+
+test('video recipe restores a Seedance draft without its task ID and refuses to silently reuse replaced references', () => {
+  const first = node('one', 'reference', { imageUrl: '/still' })
+  const clip = node('clip', 'video-reference', { videoUrl: '/motion' })
+  const output = node('output', 'video', { videoUrl: '/video' })
+  const recipe = videoGenerationRecipe(output, '1080p', 9, [{ sourceNode: first }], [{ sourceNode: clip }], new Map(), true)
+  const item = { id: output.id, status: '成功', videoUrl: output.data.videoUrl, model: 'seedance-2.5',
+    seedance: { taskId: 'old-task' }, prompt: '动起来', size: '864x1536', recipe }
+  const ctx = reuseHarness([first, clip, output], [item])
+  const fresh = ctx.nodes.at(-1)
+  assert.equal(fresh.data.seedanceDraft, true)
+  assert.equal(fresh.data.videoDuration, 9)
+  assert.equal(fresh.data.videoResolution, '480p')
+  assert.equal(fresh.data.seedance, undefined)
+  assert.equal(fresh.data.videoUrl, undefined)
+  assert.deepEqual(plain(ctx.edges.map(e => e.targetHandle)), ['image-1', 'video-1'])
+  clip.data.mediaRevision = 'replaced'
+  const missing = reuseHarness([first, clip, output], [item])
+  assert.equal(missing.edges.length, 0)
+  assert.match(missing.toast, /视频 1 已失效/)
+})
+
+test('legacy runs keep their recorded model when available and do not invent reference links', () => {
+  const output = node('output', 'image', { imageUrl: '/image', imageProvider: 'apimart' })
+  const record = { id: output.id, imageUrl: output.data.imageUrl, model: nanoBanana3Model.id, status: '成功' }
+  const ctx = reuseHarness([output], [record])
+  assert.equal(ctx.nodes.at(-1).data.imageProvider, 'fal')
+  assert.equal(ctx.nodes.at(-1).data.model, nanoBanana3Model.id)
+  assert.equal(ctx.edges.length, 0)
+  assert.match(ctx.toast, /旧版本/)
+  const malformed = reuseHarness([output], [{ ...record, recipe: { id: 'broken', provider: 'fal', inputs: [null] } }])
+  assert.match(malformed.toast, /旧版本/)
+  const mock = reuseHarness([output], [{ ...record, model: 'local-simulated' }])
+  assert.equal(mock.nodes.at(-1).data.imageProvider, 'mock')
 })
 
 test('a version row copies its own image or video and metadata to the right of a grouped source', () => {
@@ -631,6 +740,10 @@ test('image and video show all generation controls in the active floating panel 
   const { renderToStaticMarkup } = await import('react-dom/server')
   const selectModule = vm.createContext({ require, exports: {} })
   vm.runInContext(compile(readFileSync(new URL('../src/GenerationSelect.tsx', import.meta.url), 'utf8')), selectModule)
+  const costModule = vm.createContext({ require, exports: {} })
+  vm.runInContext(compile(readFileSync(new URL('../src/GenerationCost.tsx', import.meta.url), 'utf8')), costModule)
+  const versionPromptModule = vm.createContext({ require, exports: {} })
+  vm.runInContext(compile(readFileSync(new URL('../src/VersionPrompt.tsx', import.meta.url), 'utf8')), versionPromptModule)
   const model = { id: 'test', label: 'test', resolutions: ['1K'], defaultResolution: '1K', minDuration: 1, maxDuration: 10, defaultDuration: 5, maxReferenceVideos: 1 }
   const gptModels = openAIModelIds.map(id => ({ ...model, id }))
   const aspectRatio = { value: '1:1', label: '1:1', size: '1024x1024', cssRatio: '1 / 1' }
@@ -638,10 +751,14 @@ test('image and video show all generation controls in the active floating panel 
     ...React, ...icons, ImageIcon: icons.Image, mediaDataForCopy: mediaModule.exports.mediaDataForCopy,
     ...inputDependencies,
     useUpdateNodeInternals: () => () => {},
+    useWireActivity: () => ({ active: new Set(), muted: new Set(), inputs: new Map(), outputs: new Set(), modes: new Map() }),
     // React Flow supplies this context in the browser; render inert handles for the card test.
-    Handle: ({ id, type }) => React.createElement('span', { 'data-handle': id, 'data-type': type }),
+    Handle: ({ id, type, children }) => React.createElement('span', { 'data-handle': id, 'data-type': type }, children),
     UnifiedRange: ({ value, 'aria-label': label }) => React.createElement('input', { type: 'range', value, 'aria-label': label, readOnly: true }),
     GenerationSelect: selectModule.exports.default,
+    GenerationCost: costModule.exports.default,
+    VersionPrompt: versionPromptModule.exports.default,
+    versionModelLabel: version => version.model, ResultVersionPicker: () => null,
     Position: { Left: 'left', Right: 'right' },
     getAspectRatioOption: () => aspectRatio, aspectRatioOptions: [aspectRatio],
     defaultApiConfig: { size: '1024x1024' },
@@ -681,6 +798,7 @@ test('image and video show all generation controls in the active floating panel 
     assert.match(html, new RegExp(`aria-label="${kind === 'image' ? '图像' : '视频'}生成提示词"`))
     assert.ok(html.indexOf('floating-prompt-control') > html.indexOf('data-handle="output"'))
     assert.match(html, /data-handle="image-1"/)
+    assert.match(html, /data-handle="image-1"[^>]*><span class="port-ring"><\/span><span class="node-port-label".*?Image 1<\/span>/)
     assert.doesNotMatch(html, /data-handle="prompt"|Prompt 输入|Prompt 输出/)
     assert.match(html, /当前节点的提示词/)
     const panelStart = html.indexOf('<section class="generation-panel')
@@ -701,6 +819,26 @@ test('image and video show all generation controls in the active floating panel 
     }
     if (kind === 'video') assert.match(panel, /视频生成时长/)
     const resultData = { ...props.data, status: 'done', [kind === 'video' ? 'videoUrl' : 'imageUrl']: kind === 'video' ? '/output.mp4' : '/output.png' }
+    const items = ['第一版的原文 @Image1', '本版已运行的原文'].map((prompt, index) => ({
+      type: kind, prompt, model: '模型' + index, size: '1024x1024', url: '/version-' + index,
+    }))
+    const renderVersion = resultVersions => renderToStaticMarkup(React.createElement(context.WorkflowCard,
+      { ...props, data: { ...resultData, resultVersions } }))
+    const archived = renderVersion({ items, viewedIndex: 0, outputIndex: 1 })
+    assert.match(archived, /版本 1 的提示词" readOnly="".*第一版的原文 @Image1<\/textarea>/i)
+    assert.match(archived, /按此版参数新建/)
+    assert.match(archived, /返回编辑/)
+    assert.doesNotMatch(archived, /当前节点的提示词|本版已运行的原文|generation-submit-run/)
+    const restored = renderVersion({ items, viewedIndex: 1, outputIndex: 1 })
+    assert.match(restored, /当前节点的提示词<\/textarea>/)
+    assert.match(restored, /查看本版提示词/)
+    assert.match(restored, /generation-submit-run/)
+    const promoted = renderVersion({ items, viewedIndex: 0, outputIndex: 0, inspectPrompt: true })
+    assert.match(promoted, /第一版的原文 @Image1<\/textarea>/)
+    const missing = renderVersion({ items: [{ ...items[0], prompt: undefined }, items[1]], viewedIndex: 0, outputIndex: 1 })
+    assert.match(missing, /此版本未记录提示词/)
+    assert.doesNotMatch(missing, /当前节点的提示词/)
+    assert.equal(resultData.prompt, '当前节点的提示词')
     const result = renderToStaticMarkup(React.createElement(context.WorkflowCard, { ...props, selected: false, data: resultData }))
     const actions = result.match(/<div class="node-actions">([\s\S]*?)<\/div>/)?.[1] || ''
     assert.match(actions, new RegExp(`aria-label="放大查看${kind === 'video' ? '视频' : '图片'}"`))

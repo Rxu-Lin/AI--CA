@@ -1,0 +1,71 @@
+.canvas-toast-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 17;
+  pointer-events: none;
+  container-type: inline-size;
+}
+
+.canvas-toast[data-visible="true"] {
+  position: absolute;
+  right: 18px;
+  bottom: 18px;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) 28px;
+  align-items: center;
+  gap: 10px;
+  max-width: min(370px, calc(100% - 90px));
+  padding: 8px 8px 8px 14px;
+  pointer-events: auto;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.55;
+  border-radius: 14px;
+  border: var(--glass-frame-width) solid transparent;
+  background: var(--glass-mist) padding-box, var(--glass-fill) padding-box, var(--glass-edge) border-box;
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(20px) saturate(0);
+}
+
+.canvas-toast > span {
+  overflow-wrap: anywhere;
+  max-height: min(30vh, 180px);
+  overflow: auto;
+}
+
+.canvas-toast button {
+  display: grid;
+  place-items: center;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #bdbdbd;
+  cursor: pointer;
+}
+
+.canvas-toast button:is(:hover, :focus-visible) {
+  background: #ffffff12;
+  color: white;
+}
+
+/* Reserve room for the selection toolbar, including when the assistant is open. */
+@container (min-width: 990px) {
+  .selection-toolbar ~ .canvas-toast-layer .canvas-toast {
+    max-width: min(370px, calc(50% - 246px));
+  }
+}
+
+@container (width < 990px) {
+  .selection-toolbar ~ .canvas-toast-layer .canvas-toast {
+    top: 14px;
+    bottom: auto;
+  }
+}
+
+.image-prompt-heading .prompt-required {
+  color: #f3f3f3;
+  font-size: 12px;
+  font-weight: 500;
+}

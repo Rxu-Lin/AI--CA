@@ -82,7 +82,8 @@ export function createFalImageService(deps: Dependencies) {
         ...(body.background ? { background: body.background } : {}),
         ...(prepared.length ? { image_urls: prepared } : {}), ...(mask ? { mask_url: mask } : {}),
       })
-      return { requestId: falTaskId(data.request_id) }
+      try { return { requestId: falTaskId(data.request_id) } }
+      catch { throw new FalQueueError('fal 已响应，但未返回有效任务编号。', 502) }
     }
 
     const taskId = falTaskId(body.requestId)

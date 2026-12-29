@@ -10,6 +10,7 @@ import './UpscaleStudio.css'
 
 type Props = {
   sourceImageUrl: string
+  sourceVersion?: number
   sourceName: string
   resultImageUrl?: string
   job?: UpscaleJob
@@ -118,7 +119,7 @@ export default function UpscaleStudio(props: Props) {
         else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
       }
     }}>
-      <header className="upscale-head"><div><ScanSearch size={20} /><strong>高清修复</strong><span>TOPAZ · PRECISION</span></div><button type="button" aria-label="关闭高清修复" disabled={submitting} onClick={props.onClose}><X size={20} /></button></header>
+      <header className="upscale-head"><div><ScanSearch size={20} /><strong>高清修复{props.sourceVersion && ` · 版本 ${props.sourceVersion}`}</strong><span>TOPAZ · PRECISION</span></div><button type="button" aria-label="关闭高清修复" disabled={submitting} onClick={props.onClose}><X size={20} /></button></header>
       <div className="upscale-body">
         <div className="upscale-preview">
           <div className="upscale-stage" ref={stageRef}>

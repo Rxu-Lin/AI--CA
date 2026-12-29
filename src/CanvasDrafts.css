@@ -1,0 +1,41 @@
+.canvas-app .app-header { grid-template-columns: minmax(0, 1fr) auto; }
+.canvas-app .header-actions .layout-action { width: 32px; padding: 0; }
+.canvas-app .header-actions .layout-action:disabled { color: #7f7f7f; background: transparent; cursor: default; }
+.canvas-app .save-state { font-size: 12px; }
+.draft-status, .draft-dialog button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px; color: #ccc;
+  border: 1px solid transparent; border-radius: 9px; background: transparent; padding: 7px 9px; cursor: pointer;
+}
+.draft-status time { color: #aaa; font-variant-numeric: tabular-nums; }
+.draft-status:hover, .draft-dialog button:enabled:hover { color: white; background: #ffffff0e; border-color: #ffffff18; }
+.draft-dialog {
+  width: min(470px, calc(100vw - 32px)); border: 1.2px solid #ffffff38; color: #eee; text-align: left; padding: 0;
+  background: linear-gradient(130deg,#292929,#191919 80%); border-radius: 20px; box-shadow: inset 0 1px 10px #ffffff07, 0 22px 70px #0009;
+}
+.draft-dialog::backdrop { background: #0009; backdrop-filter: blur(4px); }
+.draft-dialog > section { padding: 18px 20px; }
+.draft-dialog header, .draft-dialog footer, .draft-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.draft-dialog h2 { margin: 0; font-size: 16px; }
+.draft-dialog p { color: #bbb; font-size: 12px; line-height: 1.65; margin: 8px 0 14px; }
+.draft-dialog p[role=alert] { color: #ffd2bf; }
+.draft-dialog .draft-list { max-height: min(45vh, 410px); overflow: auto; }
+.draft-row { padding: 6px 3px; border-top: 1px solid #ffffff12; }
+.draft-row .draft-entry { min-width: 0; display: grid; justify-content: stretch; text-align: left; gap: 4px; flex: 1; }
+.draft-dialog strong { color: #eee; font-size: 13px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.draft-dialog small { color: #bbb; font-size: 12px; }
+.draft-dialog button { flex-shrink: 0; font-size: 13px; }
+.draft-dialog button:disabled { cursor: default; }
+.draft-dialog footer { padding-top: 12px; border-top: 1px solid #ffffff1a; }
+.draft-dialog footer button:last-child { color: #191919; background: #eee; padding: 8px 12px; }
+.draft-dialog footer button:last-child:hover { color: #111; background: white; }
+@media (max-width: 1030px) {
+  .draft-status time { display: none; }
+  .canvas-app .project-name { width: clamp(88px, calc(50vw - 333px), 180px); padding-right: 8px; }
+}
+@media (max-width: 850px) {
+  .canvas-app .app-header { padding: 6px 10px; align-items: center; gap: 4px; }
+  .canvas-app { grid-template-rows: auto minmax(0,1fr); }
+  .canvas-app .header-actions { grid-area: 2 / 1 / 3 / -1; position: static; justify-self: center; transform: none; max-width: 100%; flex-wrap: wrap; }
+  .canvas-app .project-name { width: min(170px, 34vw); }
+  .canvas-app .brand-zone { flex-wrap: nowrap; }
+}

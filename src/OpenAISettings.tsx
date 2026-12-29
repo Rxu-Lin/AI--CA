@@ -1,9 +1,11 @@
 import { useState, type ReactNode } from 'react'
 import { ArrowUpRight } from 'lucide-react'
-import { openAISession, openAISessionChanged } from './openAIClient'
+import { openAISession } from './openAIClient'
+import { recheckOpenAISession, type OpenAISessionState } from './openAISession'
 
-type Props = { configured: boolean; onClose: () => void; children?: ReactNode }
-export default function OpenAISettings({ configured, onClose, children }: Props) {
+type Props = { session: OpenAISessionState; onClose: () => void; children?: ReactNode }
+export default function OpenAISettings({ session, onClose, children }: Props) {
+  const { configured, status } = session
   const [key, setKey] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -18,7 +20,6 @@ export default function OpenAISettings({ configured, onClose, children }: Props)
     try {
       await openAISession(clear ? 'DELETE' : 'POST', value)
       setKey('')
-      window.dispatchEvent(new Event(openAISessionChanged))
       if (!clear) onClose()
     } catch (e) {
       setError(e instanceof Error ? e.message : '无法更新 OpenAI 密钥。')
@@ -38,6 +39,12 @@ export default function OpenAISettings({ configured, onClose, children }: Props)
         <input id="openai-key" type="password" autoComplete="off" spellCheck={false} disabled={busy} value={key}
           onChange={event => { setKey(event.target.value); setError('') }}
           placeholder={configured ? '已配置，填写新密钥可替换' : 'sk-…'} />
+        {status === 'checking' && <span role="status">正在检查 OpenAI 会话…</span>}
+        {status === 'unreachable' && <div role="status">
+          <span>暂时无法确认会话，网络恢复后会自动复查。</span>
+          <button type="button" onClick={recheckOpenAISession}>重新检查</button>
+        </div>}
+        {status === 'ended' && <span role="status">原会话已失效，请重新填写密钥。</span>}
         {error && <p className="fal-settings-error" role="alert">{error}</p>}
       </div>
     </div>

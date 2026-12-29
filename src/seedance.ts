@@ -1,3 +1,5 @@
+import type { GenerationRecipe } from './resultVersions.ts'
+
 export type SeedanceEdit = {
   sourceUrl: string
   start: number
@@ -17,6 +19,7 @@ export type SeedanceEditRequest = {
 
 // Stored on the version itself. Never persist credentials or a request body.
 export type SeedanceJob = {
+  recipe?: GenerationRecipe
   clientRequestId: string
   taskId?: string
   draftTaskId?: string

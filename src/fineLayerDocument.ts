@@ -35,6 +35,32 @@ export type FineLayerDraft = {
   pending?: FineTask
   resultDocument?: LayerDocument
 }
+
+// Generated images can have several independent selections and paid jobs.
+// References and editable PSD results still own a single draft.
+export type FineLayerDraftStore = FineLayerDraft | { version: 2; byVersion: Record<number, FineLayerDraft> }
+
+export function fineDraftForVersion(store?: FineLayerDraftStore, version?: number) {
+  return store?.version === 2 ? (version ? store.byVersion[version] : undefined) : store
+}
+
+export function withFineDraft(store: FineLayerDraftStore | undefined, version?: number, draft?: FineLayerDraft): FineLayerDraftStore | undefined {
+  if (!version) return draft
+  const byVersion = store?.version === 2 ? { ...store.byVersion } : {}
+  if (draft) byVersion[version] = draft
+  else delete byVersion[version]
+  return Object.keys(byVersion).length ? { version: 2, byVersion } : undefined
+}
+
+export function withoutFineDraftVersion(store: Extract<FineLayerDraftStore, { version: 2 }>, version: number): FineLayerDraftStore | undefined {
+  const byVersion: Record<number, FineLayerDraft> = {}
+  for (const [key, draft] of Object.entries(store.byVersion)) {
+    const number = Number(key)
+    if (number !== version) byVersion[number > version ? number - 1 : number] = draft
+  }
+  return Object.keys(byVersion).length ? { version: 2, byVersion } : undefined
+}
+
 export function emptyFineDraft(targetLayerId?: string, fill: FillSelection = { provider: 'fal', model: 'gpt-image-2.5-flare' }): FineLayerDraft {
   return { version: 1, targetLayerId, name: '主体', prompt: '', fillPrompt: '', ...fill, points: [], elements: [] }
 }
@@ -221,7 +247,16 @@ export function undoLayerFill(doc: LayerDocument): LayerDocument {
 }
 
 // Used by project packaging; no task credentials are stored in drafts.
-export async function mapFineDraftImages(draft: FineLayerDraft, map: (url: string) => Promise<string>): Promise<FineLayerDraft> {
+export async function mapFineDraftImages(draft: FineLayerDraftStore, map: (url: string) => Promise<string>): Promise<FineLayerDraftStore> {
+  if (draft.version === 2) {
+    const byVersion: Record<number, FineLayerDraft> = {}
+    for (const [key, item] of Object.entries(draft.byVersion)) byVersion[Number(key)] = await mapSingleDraftImages(item, map)
+    return { version: 2, byVersion }
+  }
+  return mapSingleDraftImages(draft, map)
+}
+
+async function mapSingleDraftImages(draft: FineLayerDraft, map: (url: string) => Promise<string>): Promise<FineLayerDraft> {
   const mapDoc = async (doc?: LayerDocument) => doc ? { ...doc, layers: await Promise.all(doc.layers.map(async layer => ({ ...layer, imageUrl: await map(layer.imageUrl) }))), fillUndo: doc.fillUndo ? { ...doc.fillUndo, imageUrl: await map(doc.fillUndo.imageUrl) } : undefined } : undefined
   return {
     ...draft, maskUrl: draft.maskUrl ? await map(draft.maskUrl) : undefined,

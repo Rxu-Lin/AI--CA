@@ -27,6 +27,7 @@ type EditSelect = Pick<ComponentProps<typeof GenerationSelect>, 'value' | 'optio
 
 type Props = {
   sourceImageUrl: string
+  sourceVersion?: number
   sourceName?: string
   providerSelect: EditSelect
   modelSelect: EditSelect
@@ -83,7 +84,7 @@ function featherMask(source: HTMLCanvasElement, feather: number) {
   return canvas.toDataURL('image/png')
 }
 
-export default function ElementEditStudio({ sourceImageUrl, sourceName, providerSelect, modelSelect, busy = false, onClose, onGenerate }: Props) {
+export default function ElementEditStudio({ sourceImageUrl, sourceVersion, sourceName, providerSelect, modelSelect, busy = false, onClose, onGenerate }: Props) {
   const maskCanvasRef = useRef<HTMLCanvasElement>(null)
   const drawingRef = useRef(false)
   const lastPointRef = useRef<Point | null>(null)
@@ -403,7 +404,7 @@ export default function ElementEditStudio({ sourceImageUrl, sourceName, provider
         <header className="element-edit-head">
           <div>
             <Wand2 size={19} />
-            <span><strong>元素编辑</strong><small>在画面中放置多个标记，为每一处填写独立修改描述</small></span>
+            <span><strong>元素编辑{sourceVersion && ` · 版本 ${sourceVersion}`}</strong><small>在画面中放置多个标记，为每一处填写独立修改描述</small></span>
           </div>
           <button type="button" onClick={onClose} disabled={submitting || busy} title="关闭元素编辑"><X size={18} /></button>
         </header>

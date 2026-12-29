@@ -38,6 +38,7 @@ export type MultiAngleResult = {
 
 type Props = {
   sourceImageUrl: string
+  sourceVersion?: number
   sourceName?: string
   models: MultiAngleModelOption[]
   initialModelId: string
@@ -159,7 +160,7 @@ function buildPrompt(view: Preset, extraPrompt: string) {
   ].filter(Boolean).join('\n')
 }
 
-export default function MultiAngleStudio({ sourceImageUrl, sourceName, models, initialModelId, busy = false, onClose, onGenerate }: Props) {
+export default function MultiAngleStudio({ sourceImageUrl, sourceVersion, sourceName, models, initialModelId, busy = false, onClose, onGenerate }: Props) {
   const orbitCanvasRef = useRef<HTMLCanvasElement>(null)
   const modelPickerRef = useRef<HTMLDivElement>(null)
   const initialModel = models.find((model) => model.id === initialModelId) || models[0] || { id: initialModelId, label: initialModelId || '当前图像模型' }
@@ -339,7 +340,7 @@ export default function MultiAngleStudio({ sourceImageUrl, sourceName, models, i
     <div className="multi-angle-backdrop" role="presentation" onPointerDown={(event) => event.stopPropagation()}>
       <section className="multi-angle-studio" role="dialog" aria-modal="true" aria-label="多角度编辑器">
         <header className="multi-angle-head">
-          <div><Orbit size={21} /><strong>多角度编辑器</strong></div>
+          <div><Orbit size={21} /><strong>多角度编辑器{sourceVersion && ` · 版本 ${sourceVersion}`}</strong></div>
           <button type="button" onClick={onClose} disabled={submitting || busy} title="关闭多角度编辑器" aria-label="关闭多角度编辑器"><X size={21} /></button>
         </header>
 

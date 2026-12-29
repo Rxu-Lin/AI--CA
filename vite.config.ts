@@ -1,6 +1,7 @@
 import { defineConfig, type Plugin, type ViteDevServer } from 'vite'
 import react from '@vitejs/plugin-react'
 import { model3DAssetsPlugin } from './server/model3dPlugin.ts'
+import { quoteGeneration } from './server/generationQuote.ts'
 import { LayerSplitError, layerSplitPlugin } from './server/layerSplitPlugin.ts'
 import { upscalePlugin } from './server/upscalePlugin.ts'
 import { apiMartNanoBanana3Model, nanoBanana3Model, supportsTransparentPng } from './src/falImageModels.ts'
@@ -1706,6 +1707,7 @@ async function requestApiMartVideo(
   prompt: string,
   referenceImageUrls: string[],
   referenceVideoUrls: string[],
+  submitOnly = false,
 ) {
   if (!config.apiKey?.trim()) throw new UpstreamHttpError('请先填写 API Mart API Key。', 400)
   const modelId = config.videoModel || 'seedance-2.5'
@@ -1797,6 +1799,7 @@ async function requestApiMartVideo(
 
   const taskId = apiMartTaskId(created)
   if (!taskId) throw new Error(`API Mart 已响应，但没有返回视频任务 ID。响应：${compactJson(created)}`)
+  if (submitOnly) return { requestId: taskId }
 
   const taskEndpoint = apiMartTaskEndpoint(videoEndpoint, taskId)
   let consecutiveQueryFailures = 0
@@ -1827,17 +1830,33 @@ async function requestApiMartVideo(
   throw new Error(`API Mart 视频等待超时（任务 ${taskId}），任务可能仍在处理，请在 API Mart 查询此任务，避免重复提交扣费。`)
 }
 
-async function proxyImageGeneration(body: { config?: ApiConfig; prompt?: string; referenceImageUrl?: string; referenceImageUrls?: string[]; maskUrl?: string; background?: 'transparent' }) {
+async function proxyImageGeneration(body: { config?: ApiConfig; prompt?: string; referenceImageUrl?: string; referenceImageUrls?: string[]; maskUrl?: string; background?: 'transparent'; submitOnly?: boolean }) {
   const config = body.config
   const prompt = body.prompt?.trim()
   if (!config || config.mode !== 'apimart') throw new UpstreamHttpError('请选择可用的 API Mart 生图配置。', 400)
   if (!prompt) throw new UpstreamHttpError('请先填写提示词。', 400)
   if (!config.endpoint?.trim()) throw new UpstreamHttpError('请先填写 API Mart Endpoint。', 400)
-  return requestApiMartImage(config, prompt, referenceImageUrlsFromBody(body), { maskUrl: body.maskUrl, background: body.background })
+  return requestApiMartImage(config, prompt, referenceImageUrlsFromBody(body), {
+    maskUrl: body.maskUrl, background: body.background, submitOnly: body.submitOnly === true,
+  })
+}
+
+// Keep lookups separate from generation. A missing/invalid receipt can never start another task.
+async function proxyImageStatus(body: { config?: ApiConfig; requestId?: string }) {
+  const config = body?.config
+  if (config?.mode !== 'apimart' || !config.apiKey?.trim() || !config.endpoint?.trim()) {
+    throw new UpstreamHttpError('请在顶部 API 设置中配置 API Mart。', 400)
+  }
+  if (!Object.hasOwn(apiMartModelConfigs, config.model) || typeof body.requestId !== 'string' || !/^[\w-]{1,160}$/.test(body.requestId)) {
+    throw new UpstreamHttpError('模型或任务编号无效。', 400)
+  }
+  const { status, imageUrl, error } = await readApiMartImageTask(config, body.requestId)
+  return { status, imageUrl, error }
 }
 
 async function proxyVideoGeneration(body: {
   config?: ApiConfig
+  submitOnly?: boolean
   prompt?: string
   referenceImageUrl?: string
   referenceImageUrls?: string[]
@@ -1852,7 +1871,31 @@ async function proxyVideoGeneration(body: {
   const referenceVideoUrls = Array.isArray(body.referenceVideoUrls)
     ? body.referenceVideoUrls.filter((url): url is string => typeof url === 'string' && Boolean(url.trim()))
     : []
-  return requestApiMartVideo(config, prompt, referenceImageUrlsFromBody(body), referenceVideoUrls)
+  return requestApiMartVideo(config, prompt, referenceImageUrlsFromBody(body), referenceVideoUrls, body.submitOnly === true)
+}
+
+async function proxyVideoStatus(body: { config?: ApiConfig; requestId?: string }) {
+  const config = body?.config
+  if (config?.mode !== 'apimart' || !config.apiKey?.trim() || !config.endpoint?.trim()) {
+    throw new UpstreamHttpError('请在顶部 API 设置中配置 API Mart。', 400)
+  }
+  const model = config.videoModel
+  if (model === 'seedance-2.5' || !apiMartVideoModels.some(m => m.id === model) ||
+      typeof body.requestId !== 'string' || !/^[\w-]{1,160}$/.test(body.requestId)) {
+    throw new UpstreamHttpError('视频模型或任务编号无效。', 400)
+  }
+  const endpoint = apiMartTaskEndpoint(apiMartVideoEndpoint(config.endpoint.trim()), body.requestId)
+  const result = await getJson(endpoint, { Authorization: 'Bearer ' + config.apiKey.trim() }, '视频')
+  const status = apiMartTaskStatus(result)
+  if (['failed', 'failure', 'cancelled', 'canceled'].includes(status || '')) {
+    return { status: 'failed', error: apiMartTaskError(result) || 'API Mart 视频生成失败。' }
+  }
+  const videoUrl = apiMartVideoUrl(result)
+  const completed = status === 'completed' || status === 'success'
+  if (videoUrl && (completed || (model !== 'muse-video-ext' && model !== 'happywan-prime'))) {
+    return { status: 'completed', videoUrl }
+  }
+  return completed ? { status: 'failed', error: '任务已完成，但 API Mart 未返回视频地址，请核对任务。' } : { status: 'pending' }
 }
 
 function localImageLibraryPlugin(): Plugin {
@@ -1878,6 +1921,19 @@ function localImageLibraryPlugin(): Plugin {
     },
   })
   const configureApiServer = (server: Pick<ViteDevServer, 'middlewares'>) => {
+      server.middlewares.use('/api/generation/quote', async (req, res) => {
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'POST') return sendJson(res, 405, {})
+        try {
+          if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) return sendJson(res, 403, {})
+          if (Number(req.headers['content-length']) > 2048) return sendJson(res, 413, {})
+          const result = await quoteGeneration(JSON.parse(await readBody(req)), req.headers.authorization ?? '',
+            apiMartModelConfigs, apiMartVideoModels, fetchUpstream)
+          sendJson(res, 200, result)
+        } catch (error) {
+          sendJson(res, error instanceof Error && error.message === 'NO_KEY' ? 401 : 502, {})
+        }
+      })
       server.middlewares.use('/api/seedance', async (req, res, next) => {
         const op = req.url?.split('?')[0]
         if (op !== '/submit' && op !== '/status' && op !== '/preview') return next()
@@ -1926,6 +1982,20 @@ function localImageLibraryPlugin(): Plugin {
         }
       })
 
+      server.middlewares.use('/api/videos/status', async (req, res) => {
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'POST') return sendJson(res, 405, { error: '仅支持 POST 请求。' })
+        try {
+          if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) throw new UpstreamHttpError('请从画布查询生成任务。', 403)
+          const result = await proxyVideoStatus(JSON.parse(await readBody(req)))
+          sendJson(res, 200, result)
+        } catch (error) {
+          sendJson(res, error instanceof UpstreamHttpError ? error.statusCode : 502, {
+            error: error instanceof Error ? error.message : '查询视频任务失败。',
+          })
+        }
+      })
+
       server.middlewares.use('/api/videos/generate', async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
         if (req.method !== 'POST') {
           next()
@@ -1939,13 +2009,7 @@ function localImageLibraryPlugin(): Plugin {
         }
 
         try {
-          const body = JSON.parse(await readBody(req)) as {
-            config?: ApiConfig
-            prompt?: string
-            referenceImageUrl?: string
-            referenceImageUrls?: string[]
-            referenceVideoUrls?: string[]
-          }
+          const body = JSON.parse(await readBody(req)) as Parameters<typeof proxyVideoGeneration>[0]
           const result = await proxyVideoGeneration(body)
           sendJson(res, 200, result)
         } catch (error) {
@@ -1984,6 +2048,20 @@ function localImageLibraryPlugin(): Plugin {
           sendJson(res, 200, imageUrl ? { status: 'completed', imageUrl } : { status: 'pending' })
         } catch (error) {
           sendJson(res, error instanceof UpstreamHttpError ? error.statusCode : 502, { error: error instanceof Error ? error.message : '读取扩图服务失败。' })
+        }
+      })
+
+      server.middlewares.use('/api/images/status', async (req, res) => {
+        res.setHeader('Cache-Control', 'no-store')
+        if (req.method !== 'POST') return sendJson(res, 405, { error: '仅支持 POST 请求。' })
+        try {
+          if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) throw new UpstreamHttpError('请从画布查询生成任务。', 403)
+          const result = await proxyImageStatus(JSON.parse(await readBody(req)))
+          sendJson(res, 200, result)
+        } catch (error) {
+          sendJson(res, error instanceof UpstreamHttpError ? error.statusCode : 502, {
+            error: error instanceof Error ? error.message : '查询图像任务失败。',
+          })
         }
       })
 

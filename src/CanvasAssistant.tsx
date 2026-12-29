@@ -15,6 +15,7 @@ type Props = {
   project: string
   provider: AssistantProvider
   ready: boolean
+  openAINotice: string
   martKey: string
   skills: AssistantSkill[]
   onSettings: () => void
@@ -106,7 +107,7 @@ function storedWidth() {
   try { return Math.max(340, Math.min(660, Number(localStorage.getItem('canvas:sol:width')) || 400)) }
   catch { return 400 }
 }
-export default function CanvasAssistant({ canvas, project, provider, ready, martKey, skills, onClose, onSettings, onUse }: Props) {
+export default function CanvasAssistant({ canvas, project, provider, ready, openAINotice, martKey, skills, onClose, onSettings, onUse }: Props) {
   const [width, setWidth] = useState(storedWidth)
   const [chats, setChats] = useState(() => readConversations(project))
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -335,7 +336,7 @@ export default function CanvasAssistant({ canvas, project, provider, ready, mart
           </div>)}
         </div>}
         {!ready && <button className="sol-config" type="button" onClick={onSettings}>
-          <Settings2 /> 配置 {name} 密钥以启用助手 <ArrowUpRight /></button>}
+          <Settings2 /> {provider === 'openai' && openAINotice ? 'OpenAI ' + openAINotice : `配置 ${name} 密钥以启用助手`} <ArrowUpRight /></button>}
         <div className="sol-compose">
           {picker === 'polish' && <section className="sol-picker" aria-label="优化方向">
             <div className="sol-polish-head">选择优化方向

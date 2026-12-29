@@ -29,18 +29,43 @@ const serverNames = [
   'UpstreamHttpError', 'apiMartModelConfigs', 'stringValue', 'knownErrorText', 'httpFailureMessage', 'compactJson',
   'parseJsonLikeResponse', 'postJson', 'getJson', 'aspectRatioFromSize', 'apiMartSiblingEndpoint', 'apiMartTaskEndpoint',
   'apiMartTaskData', 'apiMartTaskId', 'apiMartImageFileUrl', 'apiMartImageUrl', 'apiMartMidjourneyImageUrl', 'apiMartMidjourneySize',
-  'proxyImageGeneration', 'referenceImageUrlsFromBody',
+  'proxyImageGeneration', 'proxyImageStatus', 'referenceImageUrlsFromBody',
   'apiMartTaskStatus', 'apiMartTaskError', 'apiMartResolution', 'readApiMartImageTask', 'requestApiMartImage',
   'prepareReferenceImages', 'shouldInlineReferenceImage', 'validateReferenceImage', 'parseDataUrl',
   'extensionFromMediaType', 'dataUrlFromImage', 'supportedReferenceMediaTypes', 'maxReferenceImageBytes', 'maxTotalReferenceImageBytes',
 ]
 const serverCode = compile(declarations(serverSource, serverNames))
-const modelDisplayCode = compile(declarations(appSource, ['apiMartModels', 'findCanvasImageModel', 'apiModelDisplayName'], ts.ScriptKind.TSX))
+const modelDisplayCode = compile(declarations(appSource, ['apiMartModels', 'findCanvasImageModel', 'apiModelDisplayName', 'versionModelLabel'], ts.ScriptKind.TSX))
 const config = {
   mode: 'apimart', endpoint: 'https://api.apimart.ai/v1/images/generations', apiKey: ' test-key ',
   model: 'midjourney-v8.2', imageSize: '1K', size: '864x1536',
 }
 const submitted = { code: 200, data: [{ status: 'submitted', task_id: 'task_mj_82' }] }
+
+test('ordinary image tasks return receipts immediately; status never calls a submission endpoint', async () => {
+  const h = harness([submitted, { data: { status: 'processing' } }, { data: { status: 'failed', fail_reason: 'declined' } }])
+  const result = await h.context.proxyImageGeneration({ config, prompt: 'poster', submitOnly: true })
+  assert.deepEqual(plain(result), { requestId: 'task_mj_82' })
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.waits.length, 0)
+  const check = requestId => h.context.proxyImageStatus({ config, requestId })
+  await assert.rejects(check('../invalid'), /任务编号/)
+  await assert.rejects(check(''), /任务编号/)
+  assert.equal((await check(result.requestId)).status, 'pending')
+  assert.match((await check(result.requestId)).error, /declined/)
+  assert.deepEqual(h.calls.map(call => call.method), ['POST', 'GET', 'GET'])
+  assert.ok(h.calls.slice(1).every(call => call.endpoint.endsWith('/v1/midjourney/task_mj_82')))
+})
+
+test('non-Midjourney status uses the task API and returns only the requested output', async () => {
+  const imageUrl = 'https://cdn.example/finished.png'
+  const h = harness([{ data: { status: 'completed', result: { images: [{ url: [imageUrl] }] } } }])
+  const status = await h.context.proxyImageStatus({ config: { ...config, model: 'gemini-nano-banana-3' }, requestId: 'task_88' })
+  assert.deepEqual(plain(status), { status: 'completed', imageUrl })
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.calls[0].method, 'GET')
+  assert.ok(h.calls[0].endpoint.includes('/v1/tasks/task_88'))
+})
 
 test('native outpaint passes the alpha mask and exact work size and returns the submission receipt immediately', async () => {
   const h = harness([submitted])
@@ -80,10 +105,21 @@ function harness(responses = [submitted, success]) {
 }
 
 function modelDisplayContext() {
-  const context = vm.createContext({ apiMartVideoModels, apiMartNanoBanana3Model })
+  const context = vm.createContext({ apiMartVideoModels, apiMartNanoBanana3Model, falImageModels: [nanoBanana3Model] })
   vm.runInContext(modelDisplayCode, context)
   return context
 }
+
+test('generation versions label the recorded image or video model without guessing missing or legacy variants', () => {
+  const { versionModelLabel } = modelDisplayContext()
+  for (const [model, name] of [
+    ['gemini-3-pro-image-preview', 'Nano Banana Pro'], [nanoBanana3Model.id, 'Nano Banana 3'],
+    ['gpt-image-2.6-sunburst', 'GPT Image 2.6 Sunburst'], ['gpt-image-2.6', 'GPT Image 2.6'],
+    ['seedance-2.5', 'Seedance 2.5'], ['muse-video-ext', 'Muse Video'], ['happywan-prime', 'HappyWan Prime'],
+    ['local-simulated', '本地模拟'], ['archived-model', 'archived-model'], [undefined, '未记录模型'],
+  ]) assert.equal(versionModelLabel({ model }), name)
+  assert.equal(versionModelLabel({ seedance: { draft: true } }), 'Seedance 2.5')
+})
 
 test('API Mart Nano Banana 3 uses the PNG background switch for text and reference generation only when requested', async () => {
   const model = 'gemini-nano-banana-3'

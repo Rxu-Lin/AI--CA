@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowRight, Trash2, Video } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
+import { ArrowRight, Columns2, FilePlus2, Trash2, Video } from 'lucide-react'
 import { seedanceLabel, seedancePreviewUrl } from './seedance'
 import GenerationSelect from './GenerationSelect'
-import type { NodeResultVersions } from './resultVersions'
+import type { NodeResultVersions, ResultVersion } from './resultVersions'
+import { positionVersionMenu } from './versionMenuPlacement'
 
 function VideoThumbnail({ url, duration }: { url: string; duration?: number }) {
   const frame = useRef<HTMLSpanElement>(null)
@@ -42,14 +43,17 @@ function VideoThumbnail({ url, duration }: { url: string; duration?: number }) {
 
 type Props = {
   versions: NodeResultVersions
+  modelLabel: (item: ResultVersion) => string
   disabled: boolean
   onView: (index: number) => void
   onCopy: (index: number) => void
+  onReuse?: (index: number) => void
+  onCompare?: (event: MouseEvent<HTMLButtonElement>) => void
   onDelete?: (index: number) => void
   onUse: () => void
 }
 
-export default function ResultVersionPicker({ versions, disabled, onView, onCopy, onDelete, onUse }: Props) {
+export default function ResultVersionPicker({ versions, modelLabel, disabled, onView, onCopy, onReuse, onCompare, onDelete, onUse }: Props) {
   const { items, outputIndex, viewedIndex } = versions
   const options = useMemo(() => items.map((item, index) => ({
     value: String(index),
@@ -58,19 +62,25 @@ export default function ResultVersionPicker({ versions, disabled, onView, onCopy
       {item.type === 'video'
         ? <VideoThumbnail key={item.url} url={item.url} duration={item.videoDurationSeconds} />
         : <img className="version-thumbnail" src={item.url} alt="" loading="lazy" draggable={false} />}
-      <span className={item.seedance ? 'version-details seedance-version' : 'version-details'}>
+      <span className="version-details">
         <strong>版本 {index + 1}{item.seedance && ' · ' + seedanceLabel(item.seedance)}</strong>
+        {index === outputIndex && <span className="version-output-label">当前输出</span>}
+        <span className="version-model" title={modelLabel(item)}>{modelLabel(item)}</span>
         {item.createdAt && <small>{item.createdAt}</small>}
       </span>
-      {index === outputIndex && <span className="version-output-label">当前输出</span>}
     </>,
-  })).reverse(), [items, outputIndex])
+  })).reverse(), [items, outputIndex, modelLabel])
 
   return (
     <div className="node-version-controls nodrag nopan nowheel" onPointerDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>
       <GenerationSelect label="查看生成版本" menuLabel="生成版本" value={String(viewedIndex)}
-        options={options} disabled={disabled} onChange={value => onView(Number(value))}
-        optionActions={[{
+        options={options} disabled={disabled} onChange={value => onView(Number(value))} menuRef={positionVersionMenu}
+        optionActions={[...(onReuse ? [{
+          key: 'reuse',
+          icon: <FilePlus2 size={15} aria-hidden="true" />,
+          label: (value: string) => `按此版参数新建（版本 ${Number(value) + 1}）`,
+          onActivate: (value: string) => onReuse(Number(value)),
+        }] : []), {
           key: 'delete',
           disabled: !onDelete,
           icon: <Trash2 size={14} aria-hidden="true" />,
@@ -82,6 +92,11 @@ export default function ResultVersionPicker({ versions, disabled, onView, onCopy
           label: value => `复制版本 ${Number(value) + 1} 到画布右侧`,
           onActivate: value => onCopy(Number(value)),
         }]} />
+      {items.length > 1 && onCompare && (
+        <button type="button" aria-label="对比生成版本" title="对比生成版本" aria-haspopup="dialog" disabled={disabled} onClick={onCompare}>
+          <Columns2 size={15} aria-hidden="true" />
+        </button>
+      )}
       {viewedIndex !== outputIndex && (
         <button type="button" className="version-use" disabled={disabled} onClick={onUse} title="将这个版本用于下游节点">设为输出</button>
       )}

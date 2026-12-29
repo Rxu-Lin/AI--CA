@@ -5,7 +5,6 @@ import {
   Controls,
   getViewportForBounds,
   Handle,
-  MarkerType,
   Position,
   ReactFlow,
   SelectionMode,
@@ -40,6 +39,7 @@ import {
   Download,
   Expand,
   Eye,
+  Focus,
   FolderOpen,
   Group as GroupIcon,
   Image as ImageIcon,
@@ -59,22 +59,41 @@ import {
   Trash2,
   Upload,
   UploadCloud,
+  Undo2,
+  Redo2,
   Video,
   Wand2,
   X,
 } from 'lucide-react'
-import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import brandLogo from './assets/brand-logo.png'
 import promptLibraryMarkdown from '../提示词.md?raw'
 import UnifiedRange from './UnifiedRange'
+import CanvasNavigator from './CanvasNavigator'
+import { frameActiveTools } from './toolViewport'
 import GenerationSelect from './GenerationSelect'
+import GenerationCost from './GenerationCost'
+import { readQuote, type PriceReader } from './readGenerationQuote'
+import CanvasToast from './CanvasToast'
+import CanvasDrafts from './CanvasDrafts'
+import { CanvasUndo, undoShortcut } from './canvasUndo'
+import { isolateSceneIds, mergePendingVideos } from './draftProject'
+import { claimDraft, draftViewport, useCanvasDraft, type CanvasDraft } from './useCanvasDraft'
+import { isDraftAssetInUse, isDraftSceneInUse } from './canvasDraftStore'
 import { DisconnectibleEdge, WorkflowConnectionLine, WirePreview } from './WorkflowEdge'
+import { WireScope } from './WireScope'
+import { useWireActivity } from './wireContext'
+import { disconnectNotice, portName } from './wireActivity'
 import { settleWireDrag } from './wireTiming'
+import WireDropHints from './WireDropHints'
+import { wireError, wireInputError, wirePair, type WirePair } from './wireDrop'
 import ResultMediaPreview, { type ResultMedia } from './ResultMediaPreview'
 import { runSeedance, SeedanceRejected, seedancePreviewUrl, draftNotice, type SeedanceJob, type SeedanceEditRequest, type SeedanceInputs, type SeedanceResolution } from './seedance'
 import SeedanceFinalDialog from './SeedanceFinalDialog'
 import ResultVersionPicker, { DeleteVersionDialog } from './ResultVersionPicker'
+import VersionPrompt from './VersionPrompt'
+import { imageGenerationRecipe, resolveRecipeInputs, videoGenerationRecipe, type GenerationRecipe } from './generationRecipe'
 import ReversePromptStudio, { type ReversePromptTarget } from './ReversePromptStudio'
 import { includeCurrentResults, indexResultVersions, nodeResultVersions, versionCopyFields, versionMedia, versionsAfterDeletion, withoutVersionRecord, withVersionReversePrompt, type GenerationRecord, type NodeResultVersions, type ResultVersion, type VersionChoice } from './resultVersions'
 import { collectResultAssets, useResultAssetCleanup } from './resultAssets'
@@ -103,7 +122,7 @@ import type { LayerFillOptions } from './layerFill'
 import { renderLayerDocument, saveLayerBlob as downloadBlob, type LayerDocument, type LayerSplitJob, type RasterLayer } from './layerDocument'
 import { imageAsDataUrl, readCanvasImageFile, isLocalCanvas } from './imageDownload'
 import { collectLayerSplit, submitNanoLayerSplit, type LayerSplitInput } from './layerSplitClient'
-import { editMaskedElement, mapFineDraftImages, type FineLayerDraft } from './fineLayerDocument'
+import { editMaskedElement, fineDraftForVersion, mapFineDraftImages, withFineDraft, withoutFineDraftVersion, type FineLayerDraft, type FineLayerDraftStore } from './fineLayerDocument'
 import { collectUpscale, upscaleRequest } from './upscaleClient'
 import { upscaleDimensions, upscaleModes, type UpscaleInput, type UpscaleJob } from './upscale'
 import UpscaleStudio from './UpscaleStudio'
@@ -116,10 +135,12 @@ import { falConfigReady } from './falConfig'
 import { apiMartNanoBanana3Model, falImageEndpoint, falImageReferenceLimit, imageModelForProvider, nanoBanana3Model, nearestFalAspectRatio, supportsTransparentPng } from './falImageModels'
 import OpenAISettings from './OpenAISettings'
 import { useOpenAIConfigured } from './useOpenAIConfigured'
+import { recheckOpenAISession } from './openAISession'
 import { requestOpenAIImage } from './openAIClient'
 import { openAIModelIds, openAIReferenceLimit, openAIResolutions } from './openAIImages'
 import { requestFalImage } from './falImageClient'
-import { apiMartVideoModels, happyWanAspectRatio, happyWanAspectRatios, videoCanvasSize, type ApiMartVideoModelOption, type VideoResolutionTier } from './apiMartVideoModels'
+import { taskMayBePending, pendingTaskMessage, waitForGenerationTask, type TaskReceipt, type TaskTracking } from './generationTaskRecovery'
+import { apiMartVideoModels, happyWanAspectRatios, videoCanvasSize, type ApiMartVideoModelOption, type VideoResolutionTier } from './apiMartVideoModels'
 import OutpaintStudio, { type OutpaintSession } from './OutpaintStudio'
 import { defaultOutpaintInsets, flareModel, geometryError, OutpaintGeometryError, outpaintPrompt, outpaintTargetSize, outpaintWorkFrame, protectedRect, restoreInsets, type OutpaintInsets, type OutpaintJob, type OutpaintProvider, type OutpaintSettings, type OutpaintSide } from './outpaint'
 import { compositeOutpaint, outpaintInputs, rasterSize } from './outpaintCanvas'
@@ -263,15 +284,38 @@ type LightDirection = {
   enabled: boolean
 }
 
+type PendingVideo = {
+  mode: 'apimart'
+  mediaType: 'video'
+  requestId?: string
+  prompt: string
+  createdAt: string
+  model: string
+  size: string
+  videoResolution: VideoResolutionTier
+  videoDuration: number
+  recipe: GenerationRecipe
+}
+
+type PendingImage = TaskReceipt & {
+  prompt: string
+  createdAt: string
+  size: string
+  imageSize: ImageResolutionTier
+  exact?: { width: number; height: number }
+  recipe: GenerationRecipe
+}
+
 type WorkflowNodeData = {
   kind: NodeKind
   apiMode?: ApiMode
-  imageProvider?: ImageProvider
-  onChangeImageProvider?: (id: string, provider?: ImageProvider) => void
+  imageProvider?: ApiMode
+  onChangeImageProvider?: (id: string, provider?: ApiMode) => void
   generationPanelOpen?: boolean
   generationModelOptions?: Array<{ id: string; label: string }>
   imageResolutionOptions?: ImageResolutionTier[]
   onEnsureGenerationPanelVisible?: (id: string) => void
+  onPriceRequest?: PriceReader
   title: string
   prompt?: string
   promptMentions?: PromptMentionBinding[]
@@ -281,8 +325,11 @@ type WorkflowNodeData = {
   reversePrompt?: string
   videoUrl?: string
   outputVersion?: number
+  mediaRevision?: string
+  fixedLighting?: boolean
   resultVersions?: NodeResultVersions
-  onViewVersion?: (id: string, index: number) => void
+  onViewVersion?: (id: string, index: number, inspectPrompt?: boolean) => void
+  onReuseVersion?: (id: string, index: number) => void
   onCopyVersion?: (id: string, index: number) => void
   onDeleteVersion?: (id: string, index: number) => void
   onUseVersion?: (id: string) => void
@@ -297,7 +344,7 @@ type WorkflowNodeData = {
   layerDocument?: LayerDocument
   layerSplitJob?: LayerSplitJob
   upscaleJob?: UpscaleJob
-  fineLayerDraft?: FineLayerDraft
+  fineLayerDraft?: FineLayerDraftStore
   layerElementName?: string
   brushSize?: number
   brushColor?: RepaintBrushColor
@@ -323,6 +370,10 @@ type WorkflowNodeData = {
   seedanceDraft?: boolean
   seedance?: SeedanceJob
   seedancePending?: SeedanceJob
+  videoPending?: PendingVideo
+  imagePending?: PendingImage
+  onImageResume?: (id: string) => void
+  onImageDismiss?: (id: string) => void
   seedanceProgress?: string
   seedanceEditNode?: boolean
   onDraftMode?: (id: string, draft: boolean) => void
@@ -350,7 +401,7 @@ type WorkflowNodeData = {
   onRevealImage?: (id: string, preview?: HTMLImageElement | null) => Promise<void>
   onReplaceImage?: (id: string, file: File) => void
   onReplaceVideo?: (id: string, file: File) => void
-  onGenerate?: (id: string) => void
+  onGenerate?: (id: string, onMissingPrompt?: (message: string) => void) => void
   onChangeImageModel?: (id: string, model: string) => void
   onChangeTransparentBackground?: (id: string, enabled: boolean) => void
   onChangeImageSize?: (id: string, imageSize: ImageResolutionTier) => void
@@ -374,7 +425,29 @@ type WorkflowNodeData = {
   onRenameGroup?: (id: string) => void
 }
 
-type WorkflowNode = Node<WorkflowNodeData, 'workflow'>
+export type WorkflowNode = Node<WorkflowNodeData, 'workflow'>
+type ImageTool = 'element' | 'angle' | 'layers' | 'upscale'
+type ImageToolSession = {
+  nodeId: string
+  sourceImageUrl: string
+  sourceUrl?: string
+  sourceVersion?: number
+  sourcePrompt?: string
+}
+
+// Bind the image being viewed at click time. Connected nodes still use the committed output.
+function imageToolSource(node: WorkflowNode, versions: NodeResultVersions | undefined, tool: ImageTool) {
+  const { data } = node
+  if (tool === 'layers' && (data.layerDocument || data.layerSplitJob)) {
+    return { sourceUrl: data.sourceImageUrl || data.imageUrl }
+  }
+  if (tool === 'upscale' && data.upscaleJob) return { sourceUrl: data.sourceImageUrl }
+  const viewed = versions?.items[versions.viewedIndex]
+  return viewed?.type === 'image' && versions
+    ? { sourceUrl: viewed.url, sourceVersion: versions.viewedIndex + 1, sourcePrompt: viewed.prompt }
+    : { sourceUrl: data.imageUrl }
+}
+
 type AltMediaDragState = {
   anchorNodeId: string
   anchorStart: XYPosition
@@ -444,136 +517,102 @@ function limitVideoInputEdges(edgeValues: Edge[], nodeValues: WorkflowNode[], no
 }
 
 function normalizeImageInputEdges(edgeValues: Edge[], nodeValues: WorkflowNode[]) {
-  const imageTargetIds = nodeValues
-    .filter((node) => node.data.kind === 'image' || node.data.kind === 'video')
-    .map((node) => node.id)
-  const sourceKindById = new Map(nodeValues.map((node) => [node.id, node.data.kind]))
-  const normalizedEdges = edgeValues.map((edge) => ({ ...edge }))
-  let changed = false
-
-  for (const targetId of imageTargetIds) {
-    const imageEdges = normalizedEdges
-      .map((edge, position) => ({ edge, position, handleIndex: imageInputHandleIndex(edge.targetHandle) }))
-      .filter(
-        ({ edge, handleIndex }) =>
-          edge.target === targetId &&
-          (handleIndex !== null || (!edge.targetHandle && sourceKindById.get(edge.source) !== 'prompt' && sourceKindById.get(edge.source) !== 'video-reference')),
-      )
-      .sort((left, right) => {
-        if (left.handleIndex !== null && right.handleIndex !== null && left.handleIndex !== right.handleIndex) {
-          return left.handleIndex - right.handleIndex
-        }
-        if (left.handleIndex !== null && right.handleIndex === null) return -1
-        if (left.handleIndex === null && right.handleIndex !== null) return 1
-        return left.position - right.position
-      })
-
-    imageEdges.forEach(({ edge, position }, index) => {
-      const targetHandle = `${imageInputHandlePrefix}${index + 1}`
+  // Bucket once by target and media type. Most layout updates leave every handle intact.
+  const kinds = new Map(nodeValues.map(node => [node.id, node.data.kind]))
+  const ports = new Map<string, { position: number; index: number }[]>()
+  edgeValues.forEach((edge, position) => {
+    const kind = kinds.get(edge.target)
+    if (kind !== 'video' && kind !== 'image') return
+    const source = kinds.get(edge.source)
+    const image = imageInputHandleIndex(edge.targetHandle)
+    const video = videoInputHandleIndex(edge.targetHandle)
+    const prefix = image !== null || (!edge.targetHandle && source !== 'prompt' && source !== 'video-reference')
+      ? imageInputHandlePrefix : kind === 'video' && (video !== null || (!edge.targetHandle && source === 'video-reference'))
+      ? videoInputHandlePrefix : undefined
+    if (!prefix) return
+    const key = prefix + edge.target
+    const slot = ports.get(key) ?? []
+    slot.push({ position, index: image ?? video ?? Infinity })
+    ports.set(key, slot)
+  })
+  let result = edgeValues
+  for (const [key, items] of ports) {
+    const prefix = key.startsWith(imageInputHandlePrefix) ? imageInputHandlePrefix : videoInputHandlePrefix
+    items.sort((a, b) => a.index - b.index || a.position - b.position)
+    items.forEach(({ position }, i) => {
+      const edge = edgeValues[position]
+      const targetHandle = prefix + (i + 1)
       if (edge.targetHandle === targetHandle) return
-      normalizedEdges[position] = { ...edge, targetHandle }
-      changed = true
+      if (result === edgeValues) result = edgeValues.slice()
+      result[position] = { ...edge, targetHandle }
     })
   }
-
-  const videoTargetIds = nodeValues.filter((node) => node.data.kind === 'video').map((node) => node.id)
-
-  for (const targetId of videoTargetIds) {
-    const videoEdges = normalizedEdges
-      .map((edge, position) => ({ edge, position, handleIndex: videoInputHandleIndex(edge.targetHandle) }))
-      .filter(
-        ({ edge, handleIndex }) =>
-          edge.target === targetId &&
-          (handleIndex !== null || (!edge.targetHandle && sourceKindById.get(edge.source) === 'video-reference')),
-      )
-      .sort((left, right) => {
-        if (left.handleIndex !== null && right.handleIndex !== null && left.handleIndex !== right.handleIndex) {
-          return left.handleIndex - right.handleIndex
-        }
-        if (left.handleIndex !== null && right.handleIndex === null) return -1
-        if (left.handleIndex === null && right.handleIndex !== null) return 1
-        return left.position - right.position
-      })
-
-    videoEdges.forEach(({ edge, position }, index) => {
-      const targetHandle = `${videoInputHandlePrefix}${index + 1}`
-      if (edge.targetHandle === targetHandle) return
-      normalizedEdges[position] = { ...edge, targetHandle }
-      changed = true
-    })
-  }
-
-  return changed ? normalizedEdges : edgeValues
+  return result
 }
 
-function promptMentionOptionsForNode(generationNodeId: string, nodeValues: WorkflowNode[], edgeValues: Edge[]) {
-  const nodeById = new Map(nodeValues.map((node) => [node.id, node]))
-  const targetGenerationNodes = nodeValues.filter((node) =>
-    node.id === generationNodeId && (node.data.kind === 'image' || node.data.kind === 'video'),
-  )
+function promptMentionOptionsForNode(generationNodeId: string, nodeValues: WorkflowNode[], edgeValues: Edge[],
+  nodeById = new Map(nodeValues.map(node => [node.id, node]))) {
+  const targetNode = nodeById.get(generationNodeId)
+  if (!targetNode || (targetNode.data.kind !== 'image' && targetNode.data.kind !== 'video')) return []
   const options: PromptMentionOption[] = []
   const seenNodeIds = new Set<string>()
-
-  for (const targetNode of targetGenerationNodes) {
-    const incoming = edgeValues
-      .map((edge, edgeOrder) => ({ edge, edgeOrder, sourceNode: nodeById.get(edge.source) }))
-      .filter((item): item is { edge: Edge; edgeOrder: number; sourceNode: WorkflowNode } => (
-        item.edge.target === targetNode.id && Boolean(item.sourceNode)
-      ))
-    const imageSources = incoming
-      .filter(({ edge, sourceNode }) => (
-        Boolean(sourceNode.data.imageUrl) &&
-        (isImageInputHandle(edge.targetHandle) || (!edge.targetHandle && sourceNode.data.kind !== 'prompt'))
-      ))
-      .sort((left, right) => {
-        const leftIndex = imageInputHandleIndex(left.edge.targetHandle)
-        const rightIndex = imageInputHandleIndex(right.edge.targetHandle)
-        if (leftIndex !== null && rightIndex !== null && leftIndex !== rightIndex) return leftIndex - rightIndex
-        if (leftIndex !== null && rightIndex === null) return -1
-        if (leftIndex === null && rightIndex !== null) return 1
-        return left.edgeOrder - right.edgeOrder
-      })
-    const videoSources = incoming
-      .filter(({ edge, sourceNode }) => (
-        targetNode.data.kind === 'video' &&
-        Boolean(sourceNode.data.videoUrl) &&
-        (isVideoInputHandle(edge.targetHandle) || sourceNode.data.kind === 'video-reference')
-      ))
-      .sort((left, right) => {
-        const leftIndex = videoInputHandleIndex(left.edge.targetHandle)
-        const rightIndex = videoInputHandleIndex(right.edge.targetHandle)
-        if (leftIndex !== null && rightIndex !== null && leftIndex !== rightIndex) return leftIndex - rightIndex
-        if (leftIndex !== null && rightIndex === null) return -1
-        if (leftIndex === null && rightIndex !== null) return 1
-        return left.edgeOrder - right.edgeOrder
-      })
-
-    imageSources.forEach(({ sourceNode }, index) => {
-      if (seenNodeIds.has(sourceNode.id)) return
-      seenNodeIds.add(sourceNode.id)
-      options.push({
-        token: `@Image${index + 1}`,
-        nodeId: sourceNode.id,
-        kind: 'image',
-        label: sourceNode.data.sourceName || sourceNode.data.title,
-        slotIndex: index + 1,
-        previewUrl: sourceNode.data.imageUrl,
-      })
+  const incoming = edgeValues
+    .map((edge, edgeOrder) => ({ edge, edgeOrder, sourceNode: nodeById.get(edge.source) }))
+    .filter((item): item is { edge: Edge; edgeOrder: number; sourceNode: WorkflowNode } => (
+      item.edge.target === targetNode.id && Boolean(item.sourceNode)
+    ))
+  const imageSources = incoming
+    .filter(({ edge, sourceNode }) => (
+      Boolean(sourceNode.data.imageUrl) &&
+      (isImageInputHandle(edge.targetHandle) || (!edge.targetHandle && sourceNode.data.kind !== 'prompt'))
+    ))
+    .sort((left, right) => {
+      const leftIndex = imageInputHandleIndex(left.edge.targetHandle)
+      const rightIndex = imageInputHandleIndex(right.edge.targetHandle)
+      if (leftIndex !== null && rightIndex !== null && leftIndex !== rightIndex) return leftIndex - rightIndex
+      if (leftIndex !== null && rightIndex === null) return -1
+      if (leftIndex === null && rightIndex !== null) return 1
+      return left.edgeOrder - right.edgeOrder
     })
-    videoSources.forEach(({ sourceNode }, index) => {
-      if (seenNodeIds.has(sourceNode.id)) return
-      seenNodeIds.add(sourceNode.id)
-      options.push({
-        token: `@Video${index + 1}`,
-        nodeId: sourceNode.id,
-        kind: 'video',
-        label: sourceNode.data.sourceName || sourceNode.data.title,
-        slotIndex: index + 1,
-        previewUrl: sourceNode.data.videoUrl,
-      })
+  const videoSources = incoming
+    .filter(({ edge, sourceNode }) => (
+      targetNode.data.kind === 'video' &&
+      Boolean(sourceNode.data.videoUrl) &&
+      (isVideoInputHandle(edge.targetHandle) || sourceNode.data.kind === 'video-reference')
+    ))
+    .sort((left, right) => {
+      const leftIndex = videoInputHandleIndex(left.edge.targetHandle)
+      const rightIndex = videoInputHandleIndex(right.edge.targetHandle)
+      if (leftIndex !== null && rightIndex !== null && leftIndex !== rightIndex) return leftIndex - rightIndex
+      if (leftIndex !== null && rightIndex === null) return -1
+      if (leftIndex === null && rightIndex !== null) return 1
+      return left.edgeOrder - right.edgeOrder
     })
-  }
 
+  imageSources.forEach(({ sourceNode }, index) => {
+    if (seenNodeIds.has(sourceNode.id)) return
+    seenNodeIds.add(sourceNode.id)
+    options.push({
+      token: `@Image${index + 1}`,
+      nodeId: sourceNode.id,
+      kind: 'image',
+      label: sourceNode.data.sourceName || sourceNode.data.title,
+      slotIndex: index + 1,
+      previewUrl: sourceNode.data.imageUrl,
+    })
+  })
+  videoSources.forEach(({ sourceNode }, index) => {
+    if (seenNodeIds.has(sourceNode.id)) return
+    seenNodeIds.add(sourceNode.id)
+    options.push({
+      token: `@Video${index + 1}`,
+      nodeId: sourceNode.id,
+      kind: 'video',
+      label: sourceNode.data.sourceName || sourceNode.data.title,
+      slotIndex: index + 1,
+      previewUrl: sourceNode.data.videoUrl,
+    })
+  })
   return options
 }
 
@@ -706,7 +745,7 @@ function promptWithLightDirection(prompt: string, value?: Partial<LightDirection
   return `${prompt}\n\n灯光方向控制：主光源从画面${metadata.label}照向产品，高光重点落在产品${metadata.label}一侧，暗部和阴影向画面${metadata.oppositeLabel}自然过渡。重新塑造真实、干净、可控的材质高光与反射。保持产品外形、包装结构、品牌标识、文字内容、原始色彩、比例、摆放状态、角度与构图不变，仅调整光影。`
 }
 
-type ProjectFile = {
+export type ProjectFile = {
   version: 1 | 2 | 3
   assistantProjectId?: string
   projectName: string
@@ -906,6 +945,7 @@ function imageProviderForMode(mode: ApiMode) {
 }
 
 function nodeImageConfig(config: ApiConfig, data?: Pick<WorkflowNodeData, 'kind' | 'imageProvider' | 'model' | 'imageSize'>): ApiConfig {
+  if (data?.imageProvider === 'mock') return { ...defaultApiConfig, size: config.size }
   const mode = data?.imageProvider === 'fal' || data?.imageProvider === 'apimart' || data?.imageProvider === 'openai' ? data.imageProvider : config.mode
   const models = providerImageModels(mode)
   if (!models) return config
@@ -931,12 +971,24 @@ function findApiMartVideoModel(model?: string) {
 }
 
 function apiModelDisplayName(model: string) {
+  if (model === 'local-simulated') return '本地模拟'
   if (model === 'gpt-image-2.6') return findCanvasImageModel(model).label
   const apiMartModel = apiMartModels.find((option) => option.id === model)
   if (apiMartModel) return apiMartModel.label
   const apiMartVideoModel = apiMartVideoModels.find((option) => option.id === model)
   if (apiMartVideoModel) return apiMartVideoModel.label
   return falImageModels.find(option => option.id === model)?.label ?? model
+}
+
+function versionModelLabel(version: ResultVersion) {
+  const model = typeof version.model === 'string' ? version.model.trim() : ''
+  if (!model) return version.seedance ? 'Seedance 2.5' : '未记录模型'
+  if (model === 'local-simulated') return '本地模拟'
+  // Older records predate the Flare / Sunburst split. Don't infer a variant from today's default.
+  if (model === 'gpt-image-2.6') return 'GPT Image 2.6'
+  const service = version.recipe?.provider
+  const provider = service === 'apimart' ? 'API Mart' : service === 'openai' ? 'OpenAI' : service === 'fal' ? 'fal' : ''
+  return (provider ? provider + ' · ' : '') + apiModelDisplayName(model)
 }
 
 function apiProfileStorageKey(mode: ApiMode) {
@@ -1090,7 +1142,7 @@ function findFreeWorkflowNodePosition(
   preferred: XYPosition,
   size: { width: number; height: number },
   nodeValues: WorkflowNode[],
-  placement: 'nearby' | 'right' = 'nearby',
+  placement: 'nearby' | 'right' | 'above' = 'nearby',
 ) {
   const gap = 38
   const bounds = nodeValues.map(node => {
@@ -1107,6 +1159,14 @@ function findFreeWorkflowNodePosition(
     for (const box of bounds.sort((a, b) => a.x - b.x)) {
       if (box.x >= candidate.x + size.width + gap) break
       if (overlaps(candidate, box)) candidate.x = box.right + gap
+    }
+    return candidate
+  }
+  if (placement === 'above') {
+    const candidate = { ...preferred }
+    for (const box of bounds.sort((a, b) => b.bottom - a.bottom)) {
+      if (box.bottom + gap <= candidate.y) break
+      if (overlaps(candidate, box)) candidate.y = box.y - size.height - gap
     }
     return candidate
   }
@@ -1214,6 +1274,7 @@ function cleanNode(node: WorkflowNode): WorkflowNode {
     onPreviewResult,
     resultVersions,
     onViewVersion,
+    onReuseVersion,
     onCopyVersion,
     onDeleteVersion,
     onUseVersion,
@@ -1254,6 +1315,7 @@ function cleanNode(node: WorkflowNode): WorkflowNode {
   void onPreviewResult
   void resultVersions
   void onViewVersion
+  void onReuseVersion
   void onCopyVersion
   void onDeleteVersion
   void onUseVersion
@@ -1290,6 +1352,7 @@ function cleanNode(node: WorkflowNode): WorkflowNode {
   // Older project packages also included computed card/port state from React Flow.
   for (const key of [
     'onDraftMode', 'onVideoEdit', 'onVideoFinal', 'onVideoResume', 'onVideoDismiss', 'seedanceProgress',
+    'onImageResume', 'onImageDismiss', 'onPriceRequest',
     'generationPanelOpen', 'generationModelOptions', 'imageResolutionOptions', 'resultCopied', 'referenceSizeInputUrl',
     'imageInputConnected', 'imageInputSlots', 'videoInputConnected', 'videoInputSlots', 'outputConnected',
   ] as const) delete data[key]
@@ -1302,7 +1365,7 @@ function cleanNode(node: WorkflowNode): WorkflowNode {
   return { ...stableNode, data } as WorkflowNode
 }
 
-type CanvasEdge = Edge & { restored?: true; transferStartedAt?: number }
+export type CanvasEdge = Edge & { restored?: true; transferStartedAt?: number }
 
 function cleanEdge(edge: CanvasEdge): Edge {
   const { selected, restored, transferStartedAt, ...stableEdge } = edge
@@ -1315,7 +1378,7 @@ function cleanEdge(edge: CanvasEdge): Edge {
 // Called on clean project copies after original output metadata has been indexed in history.
 function migrateSavedImageSettings(data: WorkflowNodeData) {
   const savedModel = (model: string) => model === defaultApiConfig.model ? model : findCanvasImageModel(model).id
-  if (data.imageProvider && !imageProviderForMode(data.imageProvider)) delete data.imageProvider
+  if (data.imageProvider && data.imageProvider !== 'mock' && !imageProviderForMode(data.imageProvider)) delete data.imageProvider
   const retiredOutpaint = data.outpaintProvider && !isApiMode(data.outpaintProvider)
   if (retiredOutpaint) delete data.outpaintProvider
   if (data.kind === 'outpaint' && !data.outpaintJob && !data.outpaintGeneratedUrl &&
@@ -1345,18 +1408,28 @@ function normalizeImportedProject(project: Partial<ProjectFile>): ProjectFile {
   const versions = indexResultVersions(history)
   const nodes = migrated.nodes.map<WorkflowNode>(node => {
     migrateSavedImageSettings(node.data)
+    // Older projects stored a single selection on the committed image.
+    if (node.data.kind === 'image' && node.data.fineLayerDraft?.version === 1 && !node.data.layerDocument && !node.data.layerSplitJob) {
+      const outputIndex = nodeResultVersions(node, versions)?.outputIndex
+      if (outputIndex !== undefined && outputIndex >= 0) node.data.fineLayerDraft = withFineDraft(undefined, outputIndex + 1, node.data.fineLayerDraft)
+    }
     if (node.data.kind === 'outpaint' && (node.data.outpaintJob || node.data.outpaintGeneratedUrl)) return {
       ...node, data: { ...node.data, status: 'idle', error: '有尚未取回的扩图结果，点击续查可继续原任务。' },
     }
-    const interrupted = node.data.status === 'generating' && !node.data.upscaleJob && !node.data.layerSplitJob
+    if (node.data.status === 'generating' && (node.data.upscaleJob || node.data.layerSplitJob)) {
+      return { ...node, data: { ...node.data, status: 'error', error: '任务尚未取回，请打开工具继续查询。' } }
+    }
+    const interrupted = node.data.status === 'generating'
       && (node.data.kind === 'image' || node.data.kind === 'video' || node.data.kind === 'outpaint')
     const hasMedia = Boolean(node.data.imageUrl || node.data.videoUrl)
     const results = hasMedia ? undefined : nodeResultVersions(node, versions)
     const output = results?.items[results.outputIndex]
-    if (!output && !interrupted) return node
+    const pending = node.data.kind === 'image' ? node.data.imagePending : node.data.kind === 'video' && node.data.videoPending
+    if (!output && !interrupted && !pending) return node
     return { ...node, data: {
       ...node.data, ...(output && versionMedia(output)),
       status: interrupted ? (hasMedia || output ? 'done' : 'idle') : node.data.status,
+      ...(pending && { status: 'error' as const, error: pendingTaskMessage(pending) }),
     } }
   })
 
@@ -1503,7 +1576,9 @@ async function buildPackageProject(
   }
 
   const historyWithMedia: GenerationRecord[] = []
+  const liveIds = new Set(cleanNodes.map(node => node.id))
   for (const item of history) {
+    if (!liveIds.has(item.id)) continue
     historyWithMedia.push({
       ...item,
       imageUrl: await cacheImage(item.imageUrl),
@@ -1753,8 +1828,8 @@ function imageFromResponse(source: unknown) {
   return `data:image/png;base64,${value}`
 }
 
-async function requestGeneratedImage(prompt: string, config: ApiConfig, referenceImageUrls: string[] = [], maskUrl?: string, transparentBackground = false) {
-  if (config.mode === 'mock') {
+async function requestGeneratedImage(prompt: string, config: ApiConfig, referenceImageUrls: string[] = [], maskUrl?: string, transparentBackground = false, tracking?: TaskTracking) {
+  if (!tracking?.resume && config.mode === 'mock') {
     await new Promise((resolve) => window.setTimeout(resolve, 650))
     return createMockImage(prompt, config.size)
   }
@@ -1762,34 +1837,41 @@ async function requestGeneratedImage(prompt: string, config: ApiConfig, referenc
   const background = transparentBackground && supportsTransparentPng(config.mode, config.model)
     ? { background: 'transparent' as const } : {}
   let imageUrl: string
-  if (config.mode === 'openai') {
+  if (tracking?.resume) {
+    imageUrl = await waitForGenerationTask(tracking.resume, config, tracking.signal, true)
+  } else if (config.mode === 'openai') {
     imageUrl = await requestOpenAIImage({
       prompt, model: config.model, size: config.size, imageSize: config.imageSize, referenceImageUrls, maskUrl,
       ...background,
-    })
+    }, tracking?.signal)
     return cacheCanvasImage(imageUrl).catch(() => imageUrl)
-  }
-  if (config.mode === 'fal') {
+  } else if (config.mode === 'fal') {
     imageUrl = await requestFalImage({
       prompt, model: config.model, size: config.size, imageSize: config.imageSize, referenceImageUrls, maskUrl,
       ...background,
-    })
-    if (isLocalCanvas()) {
-      try { return await cacheCanvasImage(imageUrl) } catch { return imageUrl }
-    }
+    }, tracking)
   } else {
     const response = await fetch('/api/images/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, config, referenceImageUrls, maskUrl, ...background }),
+      body: JSON.stringify({ prompt, config, referenceImageUrls, maskUrl, ...background, ...(tracking && { submitOnly: true }) }),
+      signal: tracking?.signal,
     })
 
     const json = await response.json().catch(() => null)
     if (!response.ok) {
       const message = typeof json?.error === 'string' ? json.error : `请求失败：${response.status} ${response.statusText}`
-      throw new Error(message)
+      throw Object.assign(new Error(message), { status: response.status })
     }
-    imageUrl = imageFromResponse(json)
+    if (tracking && typeof json?.requestId === 'string' && json.requestId) {
+      tracking.accepted(json.requestId)
+      imageUrl = await waitForGenerationTask({ mode: 'apimart', model: config.model, requestId: json.requestId, edit: !!referenceImageUrls.length }, config, tracking.signal)
+    } else {
+      imageUrl = imageFromResponse(json)
+    }
+  }
+  if (isLocalCanvas() && (config.mode === 'fal' || /^https?:\/\//i.test(imageUrl))) {
+    try { return await cacheCanvasImage(imageUrl) } catch { return imageUrl }
   }
   if (isLocalCanvas() || imageUrl.startsWith('data:image/')) return imageUrl
   // A provider URL may expire while the canvas is open. Keep the bytes with this version when available.
@@ -1817,19 +1899,25 @@ async function requestGeneratedVideo(
   config: ApiConfig,
   referenceImageUrls: string[] = [],
   referenceVideoUrls: string[] = [],
+  tracking?: TaskTracking,
 ) {
+  if (tracking?.resume) return waitForGenerationTask(tracking.resume, config, tracking.signal, true)
   const response = await fetch('/api/videos/generate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt, config, referenceImageUrls, referenceVideoUrls }),
+    body: JSON.stringify({ prompt, config, referenceImageUrls, referenceVideoUrls, submitOnly: !!tracking }),
+    signal: tracking?.signal,
   })
 
   const json = await response.json().catch(() => null)
   if (!response.ok) {
     const message = typeof json?.error === 'string' ? json.error : `请求失败：${response.status} ${response.statusText}`
-    throw new Error(message)
+    throw Object.assign(new Error(message), { status: response.status })
   }
-
+  if (tracking && typeof json?.requestId === 'string' && json.requestId) {
+    tracking.accepted(json.requestId)
+    return waitForGenerationTask({ mode: 'apimart', mediaType: 'video', model: config.videoModel, requestId: json.requestId }, config, tracking.signal)
+  }
   return videoFromResponse(json)
 }
 
@@ -2285,6 +2373,7 @@ function ApiModeSelect({ value, onChange }: { value: ApiMode; onChange: (mode: A
 }
 
 function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
+  const wires = useWireActivity()
   const updateNodeInternals = useUpdateNodeInternals()
   const cardRef = useRef<HTMLDivElement>(null)
   const [downloadError, setDownloadError] = useState<{ url: string; message: string }>()
@@ -2298,6 +2387,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   const isPromptComposingRef = useRef(false)
   const lastCommittedPromptRef = useRef(data.prompt || '')
   const [promptDraft, setPromptDraft] = useState(data.prompt || '')
+  const [promptWarning, setPromptWarning] = useState('')
   const [promptMentionBindings, setPromptMentionBindings] = useState<PromptMentionBinding[]>(data.promptMentions || [])
   const [mentionMenuOpen, setMentionMenuOpen] = useState(false)
   const [mentionQuery, setMentionQuery] = useState('')
@@ -2321,6 +2411,8 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   const isGenerating = data.status === 'generating'
   const versions = data.resultVersions
   const viewedVersion = versions?.items[versions.viewedIndex]
+  const showVersionPrompt = !isGenerating && versions && viewedVersion &&
+    (versions.viewedIndex !== versions.outputIndex || versions.inspectPrompt)
   const shownJob = viewedVersion ? viewedVersion.seedance : data.seedance
   const previewModel = viewedVersion?.model ?? data.model
   // A previous version can still be transparent after changing the provider or turning the switch off.
@@ -2416,6 +2508,8 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
       ? `多角度结果 · ${sourceWidth} × ${sourceHeight}`
     : isReference || isVideoReference
       ? (data.sourceName || data.title)
+      : viewedVersion && versions && versions.viewedIndex !== versions.outputIndex && !isGenerating
+        ? `版本 ${versions.viewedIndex + 1} · ${versionModelLabel(viewedVersion)}`
       : isImage || isVideo
         ? (isImage && data.apiMode === 'openai' ? 'OpenAI · ' : isImage && data.apiMode === 'fal' ? 'fal · ' : '') + (apiModelDisplayName(configuredModelName) || data.title)
         : data.title
@@ -2430,12 +2524,40 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
       : [{ id: `${videoInputHandlePrefix}1`, index: 1, connected: false }]
     : []
   const totalInputSlots = imageInputSlots.length + videoInputSlots.length
-  const expandedPortHeight = isHappyWan && totalInputSlots > 6 ? (totalInputSlots - 1) * 24 : 0
-  const inputPortSpan = Math.min(60, (totalInputSlots - 1) * 12)
-  const inputPortStep = totalInputSlots > 1 ? inputPortSpan / (totalInputSlots - 1) : 0
-  const inputPortTop = (rowIndex: number) => expandedPortHeight
-    ? `calc(50% + ${rowIndex * 24 - expandedPortHeight / 2}px)`
-    : `${50 - inputPortSpan / 2 + inputPortStep * rowIndex}%`
+  const portStep = totalInputSlots > 6 ? 32 : 42
+  const expandedPortHeight = (totalInputSlots - 1) * portStep
+  const reference = isReference || isVideoReference
+  function inputHandle(slot: typeof imageInputSlots[number], row: number, video: boolean) {
+    const label = video ? (isEditVideo ? '原片' : `Video ${slot.index}`)
+      : (isImage || isVideo ? `Image ${slot.index}` : 'Image')
+    const free = !slot.connected && !isEditVideo
+    const link = wires.inputs.get(nodeId)?.get(slot.id)
+    const mode = link && wires.modes.get(link.id)
+    const active = mode === 'on' || mode === 'hot'
+    return (
+      <Handle key={slot.id} id={slot.id} type="target" position={Position.Left}
+        className={`node-handle ${video ? 'video' : 'image'}-input-handle ${slot.connected ? 'connected' : ''} ${active ? 'wire-active' : ''}`}
+        style={{ top: `calc(50% + ${row * portStep - expandedPortHeight / 2}px)` }}
+        isConnectable={free} isConnectableStart={free} aria-label={`${label} 输入`}
+        title={isEditVideo ? '此版本使用编辑时的原片' : link ? `点击追踪 ${label} 的来源`
+          : `连接到 ${label}，或向左拖出参考${video ? '视频' : '图'}节点`}
+        onPointerEnter={event => {
+          if (link && event.pointerType !== 'touch' && !event.currentTarget.dataset.wireDrop) wires.trace({ edge: link.id })
+        }}
+        onPointerLeave={() => { if (link) wires.trace() }}
+        onClickCapture={event => {
+          if (!link || event.currentTarget.dataset.wireDrop) return
+          event.stopPropagation()
+          wires.pick(link.id)
+        }}
+      >
+        <span className={link?.transferStartedAt === undefined ? 'port-ring' : 'port-ring wire-arrive'} />
+        <span className="node-port-label" aria-hidden="true">
+          {video ? <Video size={14} /> : <ImageIcon size={14} />}{label}
+        </span>
+      </Handle>
+    )
+  }
   const imageSlotSignature = [
     ...imageInputSlots.map((slot) => `${slot.id}:${slot.connected}`),
     ...videoInputSlots.map((slot) => `${slot.id}:${slot.connected}`),
@@ -2443,7 +2565,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
 
   useEffect(() => {
     updateNodeInternals(nodeId)
-    if (!panelOpen) return
+    if (!panelOpen && !(selected && data.generationPanelOpen)) return
     let timer: number | undefined
     const ensureVisible = () => {
       window.clearTimeout(timer)
@@ -2452,9 +2574,10 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
     }
     const panel = generationPanelRef.current
     const observer = new ResizeObserver(ensureVisible)
-    if (panel) {
-      observer.observe(panel)
-      const canvas = panel.closest('.react-flow')
+    if (cardRef.current) {
+      if (panel) observer.observe(panel)
+      observer.observe(cardRef.current)
+      const canvas = cardRef.current.closest('.react-flow')
       if (canvas) observer.observe(canvas)
     }
     window.addEventListener('resize', ensureVisible)
@@ -2464,7 +2587,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
       observer.disconnect()
       window.removeEventListener('resize', ensureVisible)
     }
-  }, [imageSlotSignature, expandedPortHeight, nodeId, updateNodeInternals, panelOpen, data.size, nodeFrameAspectRatio])
+  }, [imageSlotSignature, expandedPortHeight, nodeId, updateNodeInternals, panelOpen, selected, data.generationPanelOpen, data.size, nodeFrameAspectRatio])
 
   useEffect(() => {
     const nextPrompt = data.prompt || ''
@@ -2477,16 +2600,20 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
   }, [data.promptMentions])
 
   useEffect(() => {
-    if (isGenerating || !panelOpen) {
+    if (isGenerating || !panelOpen || showVersionPrompt) {
       setMentionMenuOpen(false)
     }
-  }, [isGenerating, panelOpen])
+  }, [isGenerating, panelOpen, showVersionPrompt])
+
+  useEffect(() => {
+    setPromptWarning('')
+  }, [panelOpen, selectedModelId, promptDraft, promptMentionOptions.length])
 
   function rememberDecodedSize(url: string | undefined, width: number, height: number) {
     if (url && width > 0 && height > 0) setDecodedSize({ url, width, height })
   }
 
-  function openResultPreview(event: ReactMouseEvent<HTMLButtonElement>) {
+  function openResultPreview(event: ReactMouseEvent<HTMLButtonElement>, compare = false) {
     event.stopPropagation()
     if (!resultUrl || isGenerating || !data.onPreviewResult) return
     const player = resultVideoRef.current
@@ -2503,6 +2630,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
       type: isVideo ? 'video' : 'image',
       url: resultUrl,
       initialRatio: nodePixelSize.width / nodePixelSize.height,
+      compare,
       playback,
     })
   }
@@ -2570,15 +2698,30 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
     }, 0)
   }
 
+  function runGeneration() {
+    data.onGenerate?.(nodeId, message => {
+      setPromptWarning(message)
+      promptTextareaRef.current?.focus({ preventScroll: true })
+    })
+  }
+
   const promptEditor = (
     <div className="image-prompt-control nodrag nopan nowheel">
       <span className="image-prompt-heading">
         <span>提示词</span>
+        {!isGenerating && !promptWarning && versions && viewedVersion && viewedVersion.prompt !== promptDraft && (
+          <button type="button" onClick={() => data.onViewVersion?.(nodeId, versions.viewedIndex, true)}>
+            查看本版提示词
+          </button>
+        )}
+        {promptWarning && <span className="prompt-required" role="alert" id={`prompt-warning-${nodeId}`}>{promptWarning}</span>}
       </span>
       <div className="prompt-editor-shell">
         <textarea
           ref={promptTextareaRef}
           aria-label={isVideo ? '视频生成提示词' : isImage ? '图像生成提示词' : '提示词'}
+          aria-invalid={promptWarning ? true : undefined}
+          aria-describedby={promptWarning ? `prompt-warning-${nodeId}` : undefined}
           value={promptDraft}
           rows={4}
           placeholder={supportsPromptMentions ? '输入提示词，键入 @ 引用已连接素材' : '输入提示词'}
@@ -2703,11 +2846,19 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
     <div className={`workflow-node-shell ${selected ? 'selected' : ''}`}>
     <div
       ref={cardRef}
-      className={`workflow-node ${selected ? 'selected' : ''} ${data.kind}`}
-      style={{ width: cardWidth, minHeight: expandedPortHeight ? expandedPortHeight + 40 : undefined }}
+      className={`workflow-node ${selected ? 'selected' : ''} ${data.kind} ${wires.active.has(nodeId) ? 'wire-active' : ''} ${reference && wires.muted.has(nodeId) ? 'wire-muted' : ''}`}
+      style={{ width: cardWidth, minHeight: totalInputSlots > 4 ? expandedPortHeight + 72 : undefined }}
+      onPointerEnter={event => {
+        if (reference && data.outputConnected && !event.buttons && event.pointerType !== 'touch') wires.trace({ source: nodeId })
+      }}
+      onPointerLeave={() => { if (reference && data.outputConnected) wires.trace() }}
+      onClick={event => {
+        // Let the handle finish click-to-connect without selecting its parent card.
+        if (event.target instanceof Element && event.target.closest('.node-handle')) event.stopPropagation()
+      }}
       title={mediaDataForCopy(data) ? '按住 Alt 并用鼠标左键拖动，可创建保留提示词的独立副本' : undefined}
     >
-      {selected && (isVideo || isVideoReference) && !isGenerating && !data.seedancePending && (shownVideoUrl || shownJob?.edit) && (
+      {selected && (isVideo || isVideoReference) && !isGenerating && !data.seedancePending && !data.videoPending && (shownVideoUrl || shownJob?.edit) && (
         <div className="image-context-actions nodrag nopan nowheel" role="toolbar" aria-label="视频操作"
           onPointerDown={event => event.stopPropagation()}>
           {shownVideoUrl && <button type="button" onClick={() => data.onVideoEdit?.(nodeId, false)}>
@@ -2718,7 +2869,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
           </button>}
         </div>
       )}
-      {selected && (isReference || isImage || ((isOutpaint || isRepaint) && shownImageUrl)) && (
+      {selected && !isGenerating && (isImage || ((isReference || isOutpaint || isRepaint) && shownImageUrl)) && (
         <div
           className="image-context-actions nodrag nopan nowheel"
           role="toolbar"
@@ -2735,10 +2886,11 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
                 <Lightbulb size={14} />
                 调整灯光
               </button>
+              {(shownImageUrl || isLayerSplitResult || isUpscaleResult) && <>
               <button
                 type="button"
-                disabled={!data.imageUrl || isGenerating}
-                title={data.imageUrl ? '打开多角度编辑器' : '请先上传或生成图片'}
+                disabled={!shownImageUrl || isGenerating}
+                title={shownImageUrl ? '打开多角度编辑器' : '请先上传或生成图片'}
                 onClick={() => data.onOpenMultiAngle?.(nodeId)}
               >
                 <Rotate3D size={14} />
@@ -2746,8 +2898,8 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
               </button>
               <button
                 type="button"
-                disabled={!data.imageUrl || isGenerating}
-                title={data.imageUrl ? '打开元素编辑工作台' : '请先上传或生成图片'}
+                disabled={!shownImageUrl || isGenerating}
+                title={shownImageUrl ? '打开元素编辑工作台' : '请先上传或生成图片'}
                 onClick={() => data.onOpenElementEdit?.(nodeId)}
               >
                 <Wand2 size={14} />
@@ -2755,18 +2907,20 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
               </button>
               <button
                 type="button"
-                disabled={isLayerSplitResult ? false : !data.imageUrl || isGenerating}
+                disabled={isLayerSplitResult ? false : !shownImageUrl || isGenerating}
                 title={isLayerSplitResult ? '查看图层并导出 PSD' : '将画面拆分为透明图层'}
                 onClick={() => data.onOpenLayerSplit?.(nodeId)}
               >
                 <Layers size={14} />
                 {isLayerSplitResult ? '编辑图层 / PSD' : '图层拆分'}
               </button>
-              <button type="button" disabled={!isUpscaleResult && (!data.imageUrl || isGenerating)} title={isUpscaleResult ? '查看高清修复与原图对比' : '保真放大与高清修复'} onClick={() => data.onOpenUpscale?.(nodeId)}>
+              <button type="button" disabled={!isUpscaleResult && (!shownImageUrl || isGenerating)} title={isUpscaleResult ? '查看高清修复与原图对比' : '保真放大与高清修复'} onClick={() => data.onOpenUpscale?.(nodeId)}>
                 <ScanSearch size={14} />高清修复
               </button>
+              </>}
             </>
           )}
+          {shownImageUrl && <>
           <button type="button" disabled={!shownImageUrl || isGenerating} title="扩展图片画布" onClick={() => data.onOpenOutpaint?.(nodeId, shownImageUrl)}>
             <Expand size={14} />AI 扩图
           </button>
@@ -2774,52 +2928,13 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             onClick={() => shownImageUrl && data.onOpenReversePrompt?.({ nodeId, imageUrl: shownImageUrl, versionIndex: viewedVersion ? versions?.viewedIndex : undefined })}>
             <ScanText size={14} />提示词反推
           </button>
+          </>}
         </div>
       )}
       {(isImage || isVideo || isOutpaint) && (
         <>
-          {imageInputSlots.map((slot, index) => {
-            const label = isImage || isVideo ? `Image ${slot.index}` : 'Image'
-            const top = inputPortTop(index)
-            return [
-              <span key={`${slot.id}-label`} className="node-port-label image-input-label" style={{ top }} aria-hidden="true">
-                <ImageIcon size={13} />
-                {label}
-              </span>,
-              <Handle
-                key={slot.id}
-                id={slot.id}
-                type="target"
-                position={Position.Left}
-                className={`node-handle image-input-handle ${slot.connected ? 'connected' : ''}`}
-                style={{ top }}
-                isConnectable={!slot.connected}
-                aria-label={`${label} 输入`}
-                title={`连接到 ${label}，或向左拖出参考图节点`}
-              />,
-            ]
-          })}
-          {videoInputSlots.map((slot, index) => {
-            const label = isEditVideo ? '原片' : `Video ${slot.index}`
-            const top = inputPortTop(imageInputSlots.length + index)
-            return [
-              <span key={`${slot.id}-label`} className="node-port-label video-input-label" style={{ top }} aria-hidden="true">
-                <Video size={13} />
-                {label}
-              </span>,
-              <Handle
-                key={slot.id}
-                id={slot.id}
-                type="target"
-                position={Position.Left}
-                className={`node-handle video-input-handle ${slot.connected ? 'connected' : ''}`}
-                style={{ top }}
-                isConnectable={!slot.connected && !isEditVideo}
-                aria-label={`${label} 输入`}
-                title={isEditVideo ? "此版本使用编辑时的原片" : `连接到 ${label}，或向左拖出参考视频节点`}
-              />,
-            ]
-          })}
+          {imageInputSlots.map((slot, index) => inputHandle(slot, index, false))}
+          {videoInputSlots.map((slot, index) => inputHandle(slot, imageInputSlots.length + index, true))}
         </>
       )}
       <div className="node-head">
@@ -2913,8 +3028,13 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             {isGenerating ? (
               <div className="node-generation-field" role="status" aria-label={isUpscaleResult ? '正在高清修复' : isLayerSplitResult ? '正在拆分图层' : '正在生成图像'}>
                 <span className="node-generation-frame" aria-hidden="true" />
-                <span className="node-generation-copy">{isUpscaleResult ? '正在高清修复…' : isLayerSplitResult ? '正在拆分图层…' : '正在生成...'}</span>
+                <span className="node-generation-copy">{isUpscaleResult ? '正在高清修复…' : isLayerSplitResult ? '正在拆分图层…'
+                  : data.imagePending?.requestId ? '已受理，等待图像…' : '正在生成…'}</span>
               </div>
+            ) : isReference ? (
+              <button className="reference-choose nodrag nopan" type="button" onClick={() => replaceImageInputRef.current?.click()}>
+                <UploadCloud size={28} />选择参考图
+              </button>
             ) : (
               <>
                 <ImageIcon size={28} />
@@ -2945,8 +3065,10 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
           />
         ) : (
           <div className="node-empty reference-video-empty" aria-live="polite">
-            <Video size={30} />
-            <span>等待参考视频</span>
+            <button className="reference-choose nodrag nopan" type="button" disabled={isGenerating}
+              onClick={() => replaceVideoInputRef.current?.click()}>
+              <Video size={28} />{isGenerating ? '正在上传…' : '选择参考视频'}
+            </button>
             <small>支持 MP4、MOV，最大 100 MB</small>
           </div>
         )
@@ -2981,7 +3103,7 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             {isGenerating ? (
               <div className="node-generation-field" role="status" aria-label="正在生成视频">
                 <span className="node-generation-frame" aria-hidden="true" />
-                <span className="node-generation-copy">{data.seedanceProgress || '正在生成视频...'}</span>
+                <span className="node-generation-copy">{data.seedanceProgress || (data.videoPending?.requestId ? '已受理，等待视频…' : '正在生成视频…')}</span>
               </div>
             ) : (
               <>
@@ -2995,11 +3117,19 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
       )}
 
       {data.error && <div className="node-error">{data.error}</div>}
-      {isVideo && !isGenerating && data.seedancePending && <div className="seedance-resume nodrag nopan">
-        <button type="button" onClick={() => data.onVideoResume?.(nodeId)}><RefreshCw size={13} />继续查询</button>
-        <button type="button" onClick={() => data.onVideoDismiss?.(nodeId)}>停止跟踪</button>
+      {isImage && !isGenerating && data.imagePending && !data.error && <div className="node-error">{pendingTaskMessage(data.imagePending)}</div>}
+      {isImage && !isGenerating && data.imagePending && <div className="seedance-resume nodrag nopan">
+        {data.imagePending.requestId && <button type="button" title="只查询原任务，不重复提交" onClick={() => data.onImageResume?.(nodeId)}>
+          <RefreshCw size={13} />继续查询
+        </button>}
+        <button type="button" onClick={() => data.onImageDismiss?.(nodeId)}>{data.imagePending.requestId ? '停止跟踪' : '已核对，解除锁定'}</button>
       </div>}
-      {isVideo && !isGenerating && !data.seedancePending && shownVideoUrl && shownJob?.draft && shownJob.taskId &&
+      {isVideo && !isGenerating && data.videoPending && !data.error && <div className="node-error">{pendingTaskMessage(data.videoPending)}</div>}
+      {isVideo && !isGenerating && (data.seedancePending || data.videoPending) && <div className="seedance-resume nodrag nopan">
+        {(data.seedancePending || data.videoPending?.requestId) && <button type="button" onClick={() => data.onVideoResume?.(nodeId)}><RefreshCw size={13} />继续查询</button>}
+        <button type="button" onClick={() => data.onVideoDismiss?.(nodeId)}>{data.videoPending && !data.videoPending.requestId ? '已核对，解除锁定' : '停止跟踪'}</button>
+      </div>}
+      {isVideo && !isGenerating && !data.seedancePending && !data.videoPending && shownVideoUrl && shownJob?.draft && shownJob.taskId &&
         <button className="seedance-final nodrag nopan" type="button" title={draftNotice(shownJob.createdAt)}
           onClick={() => data.onVideoFinal?.(nodeId, shownJob)}>
           <Clapperboard size={14} />生成高清成片
@@ -3010,9 +3140,11 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
         <>
           <div className="node-actions">
             {versions && (
-              <ResultVersionPicker versions={versions} disabled={isGenerating}
+              <ResultVersionPicker versions={versions} modelLabel={versionModelLabel} disabled={isGenerating}
+                onCompare={event => openResultPreview(event, true)}
                 onView={index => data.onViewVersion?.(nodeId, index)}
                 onCopy={index => data.onCopyVersion?.(nodeId, index)}
+                onReuse={supportsPromptMentions ? index => data.onReuseVersion?.(nodeId, index) : undefined}
                 onDelete={data.onDeleteVersion && (index => data.onDeleteVersion?.(nodeId, index))}
                 onUse={() => data.onUseVersion?.(nodeId)} />
             )}
@@ -3140,14 +3272,20 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
         id="output"
         type="source"
         position={Position.Right}
-        className={`node-handle output-handle ${data.outputConnected ? 'connected' : ''}`}
+        className={`node-handle output-handle ${data.outputConnected ? 'connected' : ''} ${wires.outputs.has(nodeId) ? 'wire-active' : ''}`}
+        onPointerEnter={event => {
+          if (!reference && data.outputConnected && !event.buttons && event.pointerType !== 'touch') wires.trace({ source: nodeId })
+        }}
+        onPointerLeave={() => { if (!reference && data.outputConnected) wires.trace() }}
         aria-label={isVideo || isVideoReference ? 'Video 输出' : 'Image 输出'}
         title={
           isVideo || isVideoReference
             ? '拖到空白处创建视频生成框，或连接到 Video 输入'
             : '拖到空白处选择图像生成或视频生成'
         }
-      />
+      >
+        <span className="port-ring" />
+      </Handle>
     </div>
     {panelOpen && (
       <section
@@ -3157,6 +3295,12 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
         onPointerDown={(event) => event.stopPropagation()}
         onClick={(event) => event.stopPropagation()}
       >
+        {showVersionPrompt ? (
+          <VersionPrompt key={versions.viewedIndex} version={viewedVersion} number={versions.viewedIndex + 1}
+            model={versionModelLabel(viewedVersion)}
+            onReturn={() => data.onViewVersion?.(nodeId, versions.outputIndex, false)}
+            onReuse={() => data.onReuseVersion?.(nodeId, versions.viewedIndex)} />
+        ) : <>
         {promptEditor}
         <div className={`generation-panel-settings ${isVideo ? 'video-generation-settings' : 'image-generation-toolbar'}`}>
           {isImage && (
@@ -3165,9 +3309,9 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
               <GenerationSelect
                 label="生图 API" menuLabel="选择生图服务商"
                 value={data.imageProvider || 'default'}
-                options={[{ value: 'default', label: '跟随顶部' }, { value: 'apimart', label: 'API Mart' }, { value: 'openai', label: 'OpenAI' }, { value: 'fal', label: 'fal' }]}
+                options={[{ value: 'default', label: '跟随顶部' }, { value: 'apimart', label: 'API Mart' }, { value: 'openai', label: 'OpenAI' }, { value: 'fal', label: 'fal' }, { value: 'mock', label: '本地模拟' }]}
                 disabled={isGenerating}
-                onChange={value => data.onChangeImageProvider?.(nodeId, value === 'default' ? undefined : value as ImageProvider)}
+                onChange={value => data.onChangeImageProvider?.(nodeId, value === 'default' ? undefined : value as ApiMode)}
                 onOpen={() => ensurePanelVisibleRef.current?.(nodeId)}
               />
             </div>
@@ -3217,10 +3361,10 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
             <button
               className="generation-submit generation-submit-run"
               type="button"
-              onClick={() => data.onGenerate?.(nodeId)}
-              disabled={isGenerating || (followsReference && !firstReferenceUrl)}
+              onClick={runGeneration}
+              disabled={isGenerating || !!data.imagePending || (followsReference && !firstReferenceUrl)}
               aria-label={isGenerating ? '正在生成' : '运行生成'}
-              title={isGenerating ? '正在生成' : '运行生成'}
+              title={isGenerating ? '正在生成' : data.imagePending ? '请先核对上一次任务，避免重复计费' : '运行生成'}
             >
               {isGenerating ? <Loader2 size={15} className="export-spinner" /> : 'Run'}
             </button>
@@ -3253,14 +3397,21 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
                 onChange={event => data.onDraftMode?.(nodeId, event.target.checked)} />
               样片模式
             </label>}
-            <button className="generation-submit generation-submit-run" type="button" onClick={() => data.onGenerate?.(nodeId)} disabled={isGenerating || !!data.seedancePending} aria-label={isGenerating ? '正在生成' : '运行视频生成'} title={isGenerating ? '正在生成' : '运行视频生成'}>
+            <button className="generation-submit generation-submit-run" type="button" onClick={runGeneration} disabled={isGenerating || !!data.seedancePending || !!data.videoPending} aria-label={isGenerating ? '正在生成' : '运行视频生成'} title={isGenerating ? '正在生成' : data.videoPending ? '请先核对上一次任务，避免重复计费' : '运行视频生成'}>
               {isGenerating ? <Loader2 size={15} className="export-spinner" /> : 'Run'}
             </button>
           </div>
         )}
+        <GenerationCost key={[selectedModelId, data.apiMode, selectedImageSize, data.size, measurement?.size,
+          selectedVideoResolution, selectedVideoDuration, draftMode, !!data.onPriceRequest].join('/')}
+          provider={data.apiMode} name={selectedModelLabel}
+          read={followsReference && !measurement?.size ? undefined : data.onPriceRequest}
+          spec={isVideo ? { model: selectedModelId, resolution: draftMode ? '480p' : selectedVideoResolution, duration: selectedVideoDuration }
+            : { model: selectedModelId, resolution: selectedImageSize, size: followsReference ? measurement?.size : data.size }} />
         {draftMode && <p className="generation-panel-hint">API Mart · 480p 样片与高清成片分别计费，建议在 3 天内转高清。</p>}
         {isMuseVideo && <p className="generation-panel-hint">最多 9 张参考图 · 原始大小合计 ≤ 11 MiB · 不支持参考视频</p>}
         {isHappyWan && <p className="generation-panel-hint">最多 50 张参考图、10 段参考视频，每段至少 2 秒，合计最多 45 秒。</p>}
+        </>}
       </section>
     )}
     </div>
@@ -3270,8 +3421,15 @@ function WorkflowCard({ data, id: nodeId, selected }: NodeProps<WorkflowNode>) {
 const workflowNodeTypes = { workflow: WorkflowCard }
 const workflowEdgeTypes = { disconnectible: DisconnectibleEdge } satisfies EdgeTypes
 
-// A tab keeps the graph only while a billable Seedance task is outstanding.
-// Normal project saves still use the ZIP package and never include API keys.
+function draftSnapshot(project: ProjectFile): ProjectFile {
+  const ids = new Set(project.nodes.map(node => node.id))
+  return {
+    ...project, nodes: project.nodes.map(cleanNode), edges: project.edges.map(cleanEdge),
+    history: project.history.filter(item => ids.has(item.id)),
+  }
+}
+
+// A separate same-tab snapshot protects in-flight Seedance jobs even if IndexedDB is unavailable.
 const videoRecoveryKey = 'canvas:seedance:in-flight:v1'
 function readVideoRecovery() {
   try {
@@ -3302,6 +3460,11 @@ export default function App() {
   const [, setPrompt] = useState(starterPrompt)
   const [projectName, setProjectName] = useState(videoRecovery?.projectName ?? '未命名项目')
   const [dirty, setDirty] = useState(!!videoRecovery)
+  const editNumber = useRef(0)
+  const [undoLog] = useState(() => new CanvasUndo())
+  const [steps, setSteps] = useState({ undo: false, redo: false })
+  const [restoredViewport, setRestoredViewport] = useState<CanvasDraft['viewport']>()
+  const deferredScenes = useRef(new Set<string>())
   const [isGenerating, setIsGenerating] = useState(false)
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [showSettings, setShowSettings] = useState(false)
@@ -3310,23 +3473,19 @@ export default function App() {
   const [openAIKeyOnly, setOpenAIKeyOnly] = useState(false)
   const [showModelStudio, setShowModelStudio] = useState(false)
   const [sketchSession, setSketchSession] = useState<{ nodeId: string | null; document?: SketchDocument } | null>(null)
-  const [elementEditSession, setElementEditSession] = useState<{
-    nodeId: string
-    sourceImageUrl: string
+  const [elementEditSession, setElementEditSession] = useState<ImageToolSession & {
     provider: ApiMode
     modelId: string
   } | null>(null)
-  const [multiAngleSession, setMultiAngleSession] = useState<{
-    nodeId: string
-    sourceImageUrl: string
-  } | null>(null)
-  const [layerSplitSession, setLayerSplitSession] = useState<{ nodeId: string; sourceImageUrl: string } | null>(null)
+  const [multiAngleSession, setMultiAngleSession] = useState<ImageToolSession | null>(null)
+  const [layerSplitSession, setLayerSplitSession] = useState<ImageToolSession | null>(null)
   const [layerJobProgress, setLayerJobProgress] = useState<Record<string, string>>({})
   const activeLayerRunsRef = useRef(new Map<string, AbortController>())
   const [videoEditSession, setVideoEditSession] = useState<{
     nodeId: string; sourceUrl: string; resultUrl?: string; initial?: SeedanceEditRequest; size: string; duration: number
   } | null>(null)
   const [videoFinal, setVideoFinal] = useState<{ id: string; job: SeedanceJob } | null>(null)
+  const imageRuns = useRef(new Map<string, AbortController>())
   const videoRuns = useRef(new Map<string, AbortController>())
   const [outpaintSession, setOutpaintSession] = useState<OutpaintSession | null>(null)
   const [pendingOutpaints, setPendingOutpaints] = useState(0)
@@ -3336,7 +3495,7 @@ export default function App() {
   const outpaintOpening = useRef(0)
   const startedOutpaintSession = useRef<OutpaintSession | null>(null)
   useEffect(() => { if (!outpaintSession) startedOutpaintSession.current = null }, [outpaintSession])
-  const [upscaleSession, setUpscaleSession] = useState<{ nodeId: string; sourceImageUrl: string } | null>(null)
+  const [upscaleSession, setUpscaleSession] = useState<ImageToolSession | null>(null)
   const [upscaleProgress, setUpscaleProgress] = useState<Record<string, string>>({})
   const activeUpscaleRunsRef = useRef(new Map<string, AbortController>())
   const [model3DEditSession, setModel3DEditSession] = useState<{
@@ -3366,7 +3525,11 @@ export default function App() {
   const [groupNameDraft, setGroupNameDraft] = useState('')
   const [apiConfig, setApiConfig] = useState<ApiConfig>(() => readStoredApiConfig())
   const falConfig = useFalConfig()
-  const openAIReady = useOpenAIConfigured()
+  const openAISession = useOpenAIConfigured()
+  const openAIReady = openAISession.configured
+  const openAINotice = openAISession.status === 'checking' ? '正在检查会话'
+    : openAISession.status === 'unreachable' ? '会话待确认'
+    : openAISession.status === 'ended' ? '会话已失效' : ''
   const generationApiReady = apiConfig.mode === 'openai' ? openAIReady
     : apiConfig.mode === 'fal' ? falConfigReady(falConfig) : Boolean(apiConfig.apiKey.trim())
   const [history, setHistory] = useState<GenerationRecord[]>(videoRecovery?.history ?? [])
@@ -3391,9 +3554,13 @@ export default function App() {
   const [isExporting, setIsExporting] = useState(false)
   const [isProjectSaving, setIsProjectSaving] = useState(false)
   const [openedProjectFileName, setOpenedProjectFileName] = useState('')
-  const [, setToast] = useState('已准备好，默认使用本地模拟生成。')
+  const toastRef = useRef<(message: string) => void>(null)
+  const setToast = useCallback((message: string) => toastRef.current?.(message), [])
 
   function openApiSettings(tab?: ApiSettingsTab, provider?: ImageProvider) {
+    if (openAISession.status === 'unreachable' || provider === 'openai' || apiConfig.mode === 'openai' || tab === 'assistant') {
+      recheckOpenAISession()
+    }
     setOpenAIKeyOnly(provider === 'openai' && apiConfig.mode !== 'openai')
     setMartKeyDraft(provider === 'apimart' && apiConfig.mode !== 'apimart' ? readStoredApiProfile('apimart')?.apiKey ?? '' : null)
     if (tab) setSettingsTab(tab)
@@ -3404,11 +3571,51 @@ export default function App() {
     providerImageModels(apiConfig.mode) ?? [{ id: apiConfig.model, label: '本地模拟' }]
   ), [apiConfig.mode, apiConfig.model])
 
-  const markDirty = useCallback(() => setDirty(true), [])
+  const markDirty = useCallback(() => { editNumber.current++; setDirty(true) }, [])
+  const draftSource = useMemo<ProjectFile>(() => ({
+    version: 3, assistantProjectId, projectName, nodes, edges, history,
+  }), [assistantProjectId, projectName, nodes, edges, history])
+  const drafts = useCanvasDraft(draftSource, dirty, videoRecovery, draftSnapshot, draft => {
+    const recovered = videoRecovery ? mergePendingVideos(draft, videoRecovery) : draft
+    loadProject(normalizeImportedProject(recovered), recovered)
+  }, setToast, flowInstance?.getViewport)
+
+  useLayoutEffect(() => {
+    if (!drafts.ready || nodes.some(node => !node.measured?.width && pendingInputAnchors.current.has(node.id))) return
+    if (undoLog.observe({ nodes, edges })) setSteps({ undo: true, redo: false })
+  }, [drafts.ready, edges, nodes, undoLog])
+
+  useEffect(() => {
+    if (!flowInstance || !restoredViewport) return
+    void flowInstance.setViewport(restoredViewport)
+    setRestoredViewport(undefined)
+  }, [flowInstance, restoredViewport])
+
+  // Deleted 3D references must stay editable while undo, redo or another draft still owns them.
+  useEffect(() => {
+    if (!deferredScenes.current.size || drafts.state.phase !== 'saved') return
+    const retained = new Set<string | undefined>()
+    for (const graph of [{ nodes }, ...undoLog.past, ...undoLog.future]) {
+      for (const node of graph.nodes) {
+        retained.add(node.data.model3DSceneId)
+        sketchSceneIds(node.data.sketch).forEach(sceneId => retained.add(sceneId))
+      }
+    }
+    let stale = false
+    for (const sceneId of deferredScenes.current) {
+      if (retained.has(sceneId)) continue
+      void isDraftSceneInUse(sceneId).then(used => {
+        if (stale || used) return
+        deferredScenes.current.delete(sceneId)
+        return deleteModel3DScene(sceneId)
+      }).catch(() => {})
+    }
+    return () => { stale = true }
+  }, [drafts.state, nodes, undoLog])
 
   useEffect(() => {
     void removeRetiredModel3DData().catch(() => setToast('旧 3D 数据暂未清理，打开模型时会重新处理。'))
-  }, [])
+  }, [setToast])
 
   useEffect(() => {
     const migrated = migrateLegacyPromptNodes(nodes, edges)
@@ -3437,7 +3644,7 @@ export default function App() {
         pendingInputAnchors.current.delete(change.id)
       }
       onNodesChange(positions.length ? [...changes, ...positions] : changes)
-      markDirty()
+      if (positions.length || changes.some(change => change.type !== 'select' && change.type !== 'dimensions')) markDirty()
     },
     [flowInstance, markDirty, onNodesChange],
   )
@@ -3445,45 +3652,72 @@ export default function App() {
   const handleEdgesChange = useCallback(
     (changes: EdgeChange<Edge>[]) => {
       setEdges((current) => normalizeImageInputEdges(applyEdgeChanges(changes, current), nodes))
-      markDirty()
+      if (changes.some(change => change.type !== 'select')) markDirty()
     },
     [markDirty, nodes, setEdges],
   )
 
+  const nodeIndex = useMemo(() => {
+    const byId = new Map<string, WorkflowNode>()
+    const childCounts = new Map<string, number>()
+    for (const node of nodes) {
+      byId.set(node.id, node)
+      if (node.parentId) childCounts.set(node.parentId, 1 + (childCounts.get(node.parentId) ?? 0))
+    }
+    return { byId, childCounts }
+  }, [nodes])
+  const wireIndex = useMemo(() => {
+    const incoming = new Map<string, CanvasEdge[]>()
+    const outputs = new Set<string>()
+    for (const edge of edges) {
+      const entries = incoming.get(edge.target) ?? []
+      entries.push(edge)
+      incoming.set(edge.target, entries)
+      outputs.add(edge.source)
+    }
+    return { incoming, outputs }
+  }, [edges])
+
+  const wireCancelled = useRef(false)
+  const cancelWireDrag = useCallback(() => { wireCancelled.current = true }, [])
+  const imageLimitIssue = useCallback((data: WorkflowNodeData, handle?: string | null) => {
+    if (data.kind !== 'image') return null
+    const config = nodeImageConfig(apiConfig, data)
+    const model = providerImageModels(config.mode)?.find(option => option.id === config.model)
+    return model && (imageInputHandleIndex(handle) ?? 0) > model.maxReferenceImages
+      ? `${model.label} 最多支持 ${model.maxReferenceImages} 张参考图。` : null
+  }, [apiConfig])
+  const connectionIssue = useCallback((connection: WirePair) => {
+    const source = nodeIndex.byId.get(connection.source)
+    const target = nodeIndex.byId.get(connection.target)
+    const incoming = wireIndex.incoming.get(connection.target) ?? []
+    const handle = connection.targetHandle
+    const media = isImageInputHandle(handle) ? 'image' : isVideoInputHandle(handle) ? 'video' : null
+    const error = wireError(connection, source?.data, target?.data, incoming, media)
+    if (error || !target) return error
+    if (target.data.kind === 'video') {
+      return videoInputLimitError(target.id, handle, incoming, findApiMartVideoModel(target.data.model || apiConfig.videoModel))
+    }
+    return imageLimitIssue(target.data, handle)
+  }, [apiConfig.videoModel, imageLimitIssue, nodeIndex, wireIndex])
+
   const handleConnect = useCallback(
     (connection: Connection) => {
-      const sourceNode = nodes.find((node) => node.id === connection.source)
-      const targetNode = nodes.find((node) => node.id === connection.target)
+      if (wireCancelled.current) return
+      const error = connectionIssue(connection)
+      if (error) { setToast(error); return }
+      const sourceNode = nodeIndex.byId.get(connection.source)
+      const targetNode = nodeIndex.byId.get(connection.target)
       const targetsImageInput = isImageInputHandle(connection.targetHandle)
-      const targetsVideoInput = isVideoInputHandle(connection.targetHandle)
-
-      if (targetNode?.data.kind === 'video') {
-        if (targetNode.data.seedanceEditNode) return
-        const error = videoInputLimitError(targetNode.id, connection.targetHandle, edges, findApiMartVideoModel(targetNode.data.model || apiConfig.videoModel))
-        if (error) { setToast(error); return }
+      const edge = { ...connection, transferStartedAt: settleWireDrag(wireDragStartedAt.current) ?? performance.now() }
+      setEdges(current => normalizeImageInputEdges(addEdge(edge, current.map(item => item.selected ? { ...item, selected: false } : item)), nodes))
+      const fromReference = sourceNode?.data.kind === 'reference' || sourceNode?.data.kind === 'video-reference'
+      if (fromReference) {
+        setSelectedNodeId(sourceNode.id)
+        setNodes(current => current.map(node => Boolean(node.selected) === (node.id === sourceNode.id)
+          ? node : { ...node, selected: node.id === sourceNode.id }))
       }
-
-      if (sourceNode?.data.kind === 'prompt' || connection.targetHandle === 'prompt') {
-        setToast('提示词请直接填写在生成框下方。')
-        return
-      }
-      if (targetNode?.data.kind === 'image' || targetNode?.data.kind === 'video' || targetNode?.data.kind === 'repaint' || targetNode?.data.kind === 'outpaint') {
-        if (targetsImageInput && sourceNode?.data.kind === 'video-reference') {
-          setToast('参考视频请连接到 Video 输入。')
-          return
-        }
-        if (targetsVideoInput && sourceNode?.data.kind !== 'video-reference' && sourceNode?.data.kind !== 'video') {
-          setToast('Video 输入仅支持参考视频节点或已生成的视频。')
-          return
-        }
-      }
-
-      if (targetNode?.data.kind === 'outpaint' && (targetNode.data.outpaintJob || targetNode.data.outpaintGeneratedUrl || targetNode.data.status === 'generating')) {
-        setToast('请先完成当前扩图任务。')
-        return
-      }
-      const edge = { ...connection, transferStartedAt: settleWireDrag(wireDragStartedAt.current) }
-      setEdges((current) => normalizeImageInputEdges(addEdge(edge, current), nodes))
+      setToast(`已连接 ${sourceNode?.data.sourceName || sourceNode?.data.title || '素材'} → ${portName(connection.targetHandle)}。`)
       if (targetNode?.data.kind === 'outpaint' && targetsImageInput) {
         setNodes(current => current.map(node => node.id === targetNode.id ? { ...node, data: { ...node.data,
           sourceImageUrl: sourceNode?.data.imageUrl, outpaintInsets: undefined, outpaintCommittedInsets: undefined,
@@ -3492,7 +3726,7 @@ export default function App() {
       }
       markDirty()
     },
-    [apiConfig.videoModel, edges, markDirty, nodes, setEdges, setNodes],
+    [connectionIssue, nodeIndex, markDirty, nodes, setEdges, setNodes, setToast],
   )
 
   const updateNodeData = useCallback(
@@ -3508,10 +3742,17 @@ export default function App() {
     [markDirty, setNodes],
   )
 
-  function viewVersion(nodeId: string, index: number) {
+  function viewVersion(nodeId: string, index: number, inspectPrompt?: boolean) {
     const versions = versionsByNode.get(nodeId)
     if (!versions?.items[index]) return
-    setVersionChoices(current => new Map(current).set(nodeId, { index, count: versions.items.length }))
+    const inspect = inspectPrompt ?? index !== versions.outputIndex
+    setVersionChoices(current => new Map(current).set(nodeId, { index, count: versions.items.length, inspectPrompt: inspect }))
+    // The version menu also works on an inactive card. Reveal its prompt without changing the output.
+    if (inspect && selectedNodeId !== nodeId && !resultPreview) {
+      setSelectedNodeId(nodeId)
+      setNodes(current => current.map(node => Boolean(node.selected) === (node.id === nodeId)
+        ? node : { ...node, selected: node.id === nodeId }))
+    }
   }
 
   function useVersionAsOutput(nodeId: string) {
@@ -3560,10 +3801,19 @@ export default function App() {
       if (!remaining.items.length) {
         Object.assign(patch, { imageUrl: undefined, videoUrl: undefined, videoDurationSeconds: undefined, seedance: undefined, seedanceEditNode: undefined, error: undefined, status: 'idle' })
       }
+      const layerDrafts = node.data.fineLayerDraft
+      if (layerDrafts?.version === 2) {
+        removedMedia.push(layerDrafts.byVersion[index + 1])
+        patch.fineLayerDraft = withoutFineDraftVersion(layerDrafts, index + 1)
+      }
       if (index === versions.outputIndex && output?.url !== version.url) {
         if (node.data.kind === 'outpaint') patch.outpaintCommittedInsets = undefined
-        removedMedia.push(node.data.layerDocument, node.data.fineLayerDraft)
-        Object.assign(patch, { layerDocument: undefined, fineLayerDraft: undefined })
+        removedMedia.push(node.data.layerDocument)
+        patch.layerDocument = undefined
+        if (layerDrafts?.version === 1) {
+          removedMedia.push(layerDrafts)
+          patch.fineLayerDraft = undefined
+        }
         if (node.data.layerDocument || node.data.layerSplitJob || node.data.upscaleJob) {
           removedMedia.push(node.data.sourceImageUrl)
           Object.assign(patch, { layerSplitJob: undefined, upscaleJob: undefined, sourceImageUrl: undefined })
@@ -3576,7 +3826,9 @@ export default function App() {
       setHistory(records => withoutVersionRecord(records, nodeId, version.type, index))
       setVersionChoices(current => {
         const choices = new Map(current)
-        if (remaining.items.length) choices.set(nodeId, { index: remaining.viewedIndex, count: remaining.items.length })
+        if (remaining.items.length) choices.set(nodeId, {
+          index: remaining.viewedIndex, count: remaining.items.length, inspectPrompt: remaining.inspectPrompt,
+        })
         else choices.delete(nodeId)
         return choices
       })
@@ -3593,12 +3845,15 @@ export default function App() {
         .filter(asset => localMediaCleanup || asset.startsWith('blob:'))
     }
     if (candidates.length) {
-      const retained = collectResultAssets([remainingNodes.map(node => node.data), remainingHistory, clipboard,
+      const retained = collectResultAssets([remainingNodes.map(node => node.data), remainingHistory, clipboard, undoLog.detachedMedia(remainingNodes),
         sketchSession, elementEditSession, multiAngleSession, layerSplitSession, upscaleSession, videoEditSession, videoFinal], location.origin)
       const shared = new Set([...retained].map(asset => asset.toLowerCase()))
       const unused = candidates.filter(asset => !shared.has(asset.toLowerCase()))
       setVersionDeletion({ ...versionDeletion, pendingAssets: unused, busy: true, message: '正在清理本地素材文件…' })
-      const results = await Promise.allSettled(unused.map(deleteUnusedAsset))
+      const results = await Promise.allSettled(unused.map(async asset => {
+        if (!asset.startsWith('blob:') && await isDraftAssetInUse(asset, drafts.activeId)) return
+        await deleteUnusedAsset(asset)
+      }))
       if (project !== generationProjectRef.current) return
       const failed = unused.filter((_, i) => results[i].status === 'rejected')
       if (failed.length) {
@@ -3639,7 +3894,11 @@ export default function App() {
     (nodeIds: string[]) => {
       const idsToDelete = collectNodeFamilyIds(nodeIds, nodes)
       if (!idsToDelete.size) return
+      if (nodes.some(node => idsToDelete.has(node.id) && (node.data.status === 'generating' || node.data.imagePending || node.data.videoPending || node.data.seedancePending))
+        && !window.confirm('所选节点还有未完成的任务。删除节点会停止本地跟踪，服务商仍可能继续生成并计费。确认删除？')) return
       for (const nodeId of idsToDelete) {
+        imageRuns.current.get(nodeId)?.abort()
+        imageRuns.current.delete(nodeId)
         videoRuns.current.get(nodeId)?.abort()
         videoRuns.current.delete(nodeId)
       }
@@ -3671,17 +3930,19 @@ export default function App() {
         idsToDelete.forEach(id => remaining.delete(id))
         return remaining
       })
-      setEdges((current) => current.filter((edge) => !idsToDelete.has(edge.source) && !idsToDelete.has(edge.target)))
+      setEdges(current => normalizeImageInputEdges(
+        current.filter(edge => !idsToDelete.has(edge.source) && !idsToDelete.has(edge.target)), nodes,
+      ))
       setSelectedNodeId((current) => (current && idsToDelete.has(current) ? null : current))
       setLightDirectionNodeId((current) => (current && idsToDelete.has(current) ? null : current))
       setElementEditSession((current) => (current && idsToDelete.has(current.nodeId) ? null : current))
       setMultiAngleSession((current) => (current && idsToDelete.has(current.nodeId) ? null : current))
       setLayerSplitSession((current) => (current && idsToDelete.has(current.nodeId) ? null : current))
-      sceneIdsToDelete.forEach((sceneId) => void deleteModel3DScene(sceneId))
+      sceneIdsToDelete.forEach((sceneId) => deferredScenes.current.add(sceneId))
       markDirty()
       setToast(idsToDelete.size > 1 ? `已删除 ${idsToDelete.size} 个画布节点。` : '已删除选中的画布节点。')
     },
-    [markDirty, nodes, refreshOutpaints, setEdges, setNodes],
+    [markDirty, nodes, refreshOutpaints, setEdges, setNodes, setToast],
   )
 
   const deleteNode = useCallback(
@@ -3701,7 +3962,7 @@ export default function App() {
 
     setGroupNameDraft(`分组 ${nodes.filter((node) => node.data.kind === 'group').length + 1}`)
     setGroupDialog({ mode: 'create', nodeIds: groupableNodes.map((node) => node.id) })
-  }, [nodes])
+  }, [nodes, setToast])
 
   const openRenameGroupDialog = useCallback(
     (groupId: string) => {
@@ -3806,26 +4067,79 @@ export default function App() {
     markDirty()
     setToast(`已创建分组“${groupName}”，包含 ${members.length} 个节点。`)
     closeGroupDialog()
-  }, [closeGroupDialog, groupDialog, groupNameDraft, markDirty, nodes, setNodes])
+  }, [closeGroupDialog, groupDialog, groupNameDraft, markDirty, nodes, setNodes, setToast])
+
+  const pickWire = useCallback((id: string) => {
+    setSelectedNodeId(null)
+    setNodes(current => current.map(node => node.selected ? { ...node, selected: false } : node))
+    setEdges(current => current.map(edge => Boolean(edge.selected) === (edge.id === id)
+      ? edge : { ...edge, selected: edge.id === id }))
+  }, [setEdges, setNodes])
+
+  const disconnectEdges = useCallback((ids: string[]) => {
+    const cuts = new Set(ids)
+    const removed = edges.filter(edge => cuts.has(edge.id))
+    if (!removed.length) return
+    const remaining = normalizeImageInputEdges(edges.filter(edge => !cuts.has(edge.id)), nodes)
+    setEdges(remaining)
+    markDirty()
+    setToast(disconnectNotice(removed, edges, remaining, nodeIndex.byId))
+  }, [edges, markDirty, nodeIndex, nodes, setEdges, setToast])
+  const disconnectEdge = useCallback((id: string) => disconnectEdges([id]), [disconnectEdges])
 
   const handleDeleteKey = useCallback(
     (event: KeyboardEvent) => {
+      if (document.querySelector('.draft-dialog[open]')) return
       if (event.key !== 'Delete' || showSettings || showModelStudio || sketchSession || elementEditSession || multiAngleSession || layerSplitSession || upscaleSession || videoEditSession || videoFinal || outpaintSession || reversePromptTarget || groupDialog || resultPreview || versionDeletion || lightDirectionNodeId || isKeyboardControlTarget(event.target)) return
 
       const selectedNodeIds = nodes.filter((node) => node.selected).map((node) => node.id)
       if (selectedNodeId && !selectedNodeIds.includes(selectedNodeId)) selectedNodeIds.push(selectedNodeId)
-      if (!selectedNodeIds.length) return
+      if (!selectedNodeIds.length) {
+        const selectedWires = edges.filter(edge => edge.selected).map(edge => edge.id)
+        if (!selectedWires.length) return
+        event.preventDefault()
+        disconnectEdges(selectedWires)
+        return
+      }
 
       event.preventDefault()
       deleteNodesByIds(selectedNodeIds)
     },
-    [deleteNodesByIds, elementEditSession, groupDialog, resultPreview, reversePromptTarget, versionDeletion, lightDirectionNodeId, multiAngleSession, layerSplitSession, upscaleSession, videoEditSession, videoFinal, outpaintSession, nodes, selectedNodeId, showModelStudio, sketchSession, showSettings],
+    [deleteNodesByIds, disconnectEdges, edges, elementEditSession, groupDialog, resultPreview, reversePromptTarget, versionDeletion, lightDirectionNodeId, multiAngleSession, layerSplitSession, upscaleSession, videoEditSession, videoFinal, outpaintSession, nodes, selectedNodeId, showModelStudio, sketchSession, showSettings],
   )
 
   useEffect(() => {
     window.addEventListener('keydown', handleDeleteKey, true)
     return () => window.removeEventListener('keydown', handleDeleteKey, true)
   }, [handleDeleteKey])
+
+  const historyBlocked = !!(showSettings || showModelStudio || sketchSession || elementEditSession || multiAngleSession ||
+    layerSplitSession || upscaleSession || videoEditSession || videoFinal || outpaintSession || reversePromptTarget ||
+    groupDialog || resultPreview || versionDeletion || lightDirectionNodeId || contextMenu || showPromptLibrary)
+  const changeLayout = useCallback((direction: 'undo' | 'redo') => {
+    const result = undoLog.step(direction, { nodes, edges })
+    if (!result) return
+    if (result === 'busy') { setToast('此操作会移除未完成的任务，请等待完成或先核对任务状态。'); return }
+    pendingInputAnchors.current.clear()
+    setNodes(result.nodes)
+    setEdges(result.edges)
+    setSelectedNodeId(null)
+    setSteps({ undo: !!undoLog.past.length, redo: !!undoLog.future.length })
+    markDirty()
+    setToast(direction === 'undo' ? '已撤销画布操作。' : '已重做画布操作。')
+  }, [edges, markDirty, nodes, setEdges, setNodes, setToast, undoLog])
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      const action = undoShortcut(event)
+      if (!action || historyBlocked || document.querySelector('dialog[open]')) return
+      if (event.target instanceof Element && event.target.closest('input, textarea, select, [role="textbox"], [contenteditable="true"], #canvas-assistant')) return
+      event.preventDefault()
+      changeLayout(action)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [changeLayout, historyBlocked])
 
   useEffect(() => {
     if (!lightDirectionNodeId) return
@@ -3852,7 +4166,7 @@ export default function App() {
         await downloadCanvasImage(data.imageUrl, fileName, preview)
       }
     },
-    [nodes, projectName, versionsByNode, viewedMediaData],
+    [nodes, projectName, versionsByNode, viewedMediaData, setToast],
   )
 
   const revealNodeImage = useCallback(
@@ -3875,13 +4189,13 @@ export default function App() {
       }
       await downloadCanvasImage(imageUrl, fileBaseName, preview)
     },
-    [nodes, projectName, versionsByNode, viewedMediaData],
+    [nodes, projectName, versionsByNode, viewedMediaData, setToast],
   )
 
   const useNodePrompt = useCallback((value: string) => {
     setPrompt(value)
     setToast('已复制节点提示词到生成面板。')
-  }, [])
+  }, [setToast])
 
   const changeNodeSize = useCallback(
     (nodeId: string, size: string) => {
@@ -3889,14 +4203,12 @@ export default function App() {
         updateNodeData(nodeId, { followReferenceSize: true })
         return
       }
-      const ratio = happyWanAspectRatio(size)?.ratio ?? getAspectRatioOption(size).label
       updateNodeData(nodeId, { size, followReferenceSize: undefined })
-      setToast(size === 'auto' ? '画面比例已设为自动。' : `尺寸比例已设为 ${ratio}（${size}）。`)
     },
     [updateNodeData],
   )
 
-  const changeNodeImageProvider = (nodeId: string, imageProvider?: ImageProvider) => {
+  const changeNodeImageProvider = (nodeId: string, imageProvider?: ApiMode) => {
     const node = nodes.find(item => item.id === nodeId)
     if (!node || node.data.kind !== 'image') return
     const config = nodeImageConfig(apiConfig, { ...node.data, imageProvider })
@@ -3911,7 +4223,6 @@ export default function App() {
         imageSize: model.defaultResolution,
         error: undefined,
       })
-      setToast(`图像模型已切换为 ${model.label}。`)
     },
     [updateNodeData],
   )
@@ -3922,7 +4233,6 @@ export default function App() {
       const model = findCanvasImageModel(nodeImageConfig(apiConfig, node?.data).model)
       const nextImageSize = model.resolutions.includes(imageSize) ? imageSize : model.defaultResolution
       updateNodeData(nodeId, { imageSize: nextImageSize, error: undefined })
-      setToast(`图像清晰度已设为 ${nextImageSize}。`)
     },
     [apiConfig, nodes, updateNodeData],
   )
@@ -3945,17 +4255,14 @@ export default function App() {
           ? { referenceRequirements: undefined } : {}),
         error: undefined,
       })
-      setToast(
-        `视频模型已切换为 ${model.label}，最多 ${model.maxReferenceImages} 张参考图${model.maxReferenceVideos ? `、${model.maxReferenceVideos} 个参考视频` : '，不支持参考视频'}。${removedCount ? `已断开 ${removedCount} 条超限或不支持的连线，原素材节点保留。` : ''}`,
-      )
+      if (removedCount) setToast(`${model.label} 已断开 ${removedCount} 条超限或不支持的连线，原素材节点保留。`)
     },
-    [apiConfig.size, edges, nodes, setEdges, updateNodeData],
+    [apiConfig.size, edges, nodes, setEdges, updateNodeData, setToast],
   )
 
   const changeNodeVideoResolution = useCallback(
     (nodeId: string, videoResolution: VideoResolutionTier) => {
       updateNodeData(nodeId, { videoResolution, error: undefined })
-      setToast(`视频像素大小已设为 ${videoResolution}。`)
     },
     [updateNodeData],
   )
@@ -4004,7 +4311,7 @@ export default function App() {
         void flowInstance?.fitView({ nodes: [{ id: referenceNodeId }], padding: 0.42, maxZoom: 1, duration: 220 })
       }, 0)
     },
-    [flowInstance, nodes, setNodes],
+    [flowInstance, nodes, setNodes, setToast],
   )
 
   const openLightDirectionEditor = useCallback(
@@ -4016,61 +4323,31 @@ export default function App() {
     [nodes],
   )
 
-  const openElementEditFromNode = useCallback(
-    async (nodeId: string) => {
-      const sourceNode = nodes.find((item) => item.id === nodeId)
-      if (!sourceNode?.data.imageUrl) {
-        setToast('请先上传或生成图片，再进行元素编辑。')
-        return
-      }
-      try {
-        setToast('正在准备元素编辑画布…')
-        const sourceImageUrl = await imageAsDataUrl(sourceNode.data.imageUrl)
-        const { mode, model } = nodeImageConfig(apiConfig, sourceNode.data)
-        setElementEditSession({ nodeId, sourceImageUrl, provider: mode, modelId: model })
-        setToast('可使用智能标记、框选或手绘选择需要修改的元素。')
-      } catch (reason) {
-        setToast(reason instanceof Error ? reason.message : '元素编辑画布打开失败')
-      }
-    },
-    [apiConfig, nodes],
-  )
-
-  const openMultiAngleFromNode = useCallback(
-    async (nodeId: string) => {
-      const sourceNode = nodes.find((item) => item.id === nodeId)
-      if (!sourceNode?.data.imageUrl) {
-        setToast('请先上传或生成图片，再进行多角度编辑。')
-        return
-      }
-      try {
-        setToast('正在准备多角度编辑器…')
-        const sourceImageUrl = await imageAsDataUrl(sourceNode.data.imageUrl)
-        setMultiAngleSession({ nodeId, sourceImageUrl })
-        setToast('请选择预设，或调整水平环绕、垂直俯仰和景别。')
-      } catch (reason) {
-        setToast(reason instanceof Error ? reason.message : '多角度编辑器打开失败')
-      }
-    },
-    [nodes],
-  )
-
-  async function openLayerSplitFromNode(nodeId: string) {
-    const source = nodes.find(node => node.id === nodeId)
-    if (!source) return
-    const imageUrl = (source.data.layerDocument || source.data.layerSplitJob) ? source.data.sourceImageUrl || source.data.imageUrl : source.data.imageUrl
-    if (!imageUrl) return
+  const imageToolOpening = useRef(0)
+  async function openImageTool(nodeId: string, tool: ImageTool) {
+    const node = nodes.find(item => item.id === nodeId)
+    if (!node) return
+    const source = imageToolSource(node, versionsByNode.get(nodeId), tool)
+    if (!source.sourceUrl) {
+      setToast('请先上传或生成图片。')
+      return
+    }
+    const sequence = ++imageToolOpening.current
+    const project = generationProjectRef.current
+    const current = () => sequence === imageToolOpening.current && project === generationProjectRef.current
     try {
-      setLayerSplitSession({ nodeId, sourceImageUrl: await imageAsDataUrl(imageUrl) })
-    } catch (error) { setToast(error instanceof Error ? error.message : '分层原图读取失败。') }
-  }
-
-  async function openUpscaleFromNode(nodeId: string) {
-    const source = nodes.find(node => node.id === nodeId)
-    const imageUrl = source?.data.upscaleJob ? source.data.sourceImageUrl : source?.data.imageUrl
-    if (!imageUrl) return
-    try { setUpscaleSession({ nodeId, sourceImageUrl: await imageAsDataUrl(imageUrl) }) }
-    catch (error) { setToast(error instanceof Error ? error.message : '高清修复原图读取失败。') }
+      const sourceImageUrl = await imageAsDataUrl(source.sourceUrl)
+      if (!current()) return
+      const session = { ...source, nodeId, sourceImageUrl }
+      if (tool === 'element') {
+        const { mode, model } = nodeImageConfig(apiConfig, node.data)
+        setElementEditSession({ ...session, provider: mode, modelId: model })
+      } else if (tool === 'angle') setMultiAngleSession(session)
+      else if (tool === 'layers') setLayerSplitSession(session)
+      else setUpscaleSession(session)
+    } catch (error) {
+      if (current()) setToast(error instanceof Error ? error.message : '编辑原图读取失败。')
+    }
   }
 
   useEffect(() => {
@@ -4128,7 +4405,7 @@ export default function App() {
       position: findImageResultPosition(source, nodes, output, 500),
       data: { kind: 'image', title: '高清修复', model: `Topaz ${mode.model}`, status: 'generating', sourceImageUrl,
         upscaleJob: job, sourceWidth: input.width, sourceHeight: input.height, size: `${output.width}x${output.height}`,
-        prompt: source.data.prompt, generationPrompt: source.data.generationPrompt,
+        prompt: upscaleSession?.sourcePrompt ?? source.data.prompt, generationPrompt: upscaleSession?.sourcePrompt ?? source.data.generationPrompt,
         sourceName: source.data.sourceName || source.data.title, createdAt: new Date().toLocaleString('zh-CN') },
     }
     setNodes(current => [...current.map(node => ({ ...node, selected: false })), resultNode])
@@ -4144,6 +4421,9 @@ export default function App() {
 
   useEffect(() => {
     const ids = new Set(nodes.map(node => node.id))
+    for (const [nodeId, controller] of imageRuns.current) {
+      if (!ids.has(nodeId)) { controller.abort(); imageRuns.current.delete(nodeId) }
+    }
     for (const [nodeId, controller] of videoRuns.current) {
       if (!ids.has(nodeId)) { controller.abort(); videoRuns.current.delete(nodeId) }
     }
@@ -4156,10 +4436,11 @@ export default function App() {
   }, [nodes])
   useEffect(() => {
     const videos = videoRuns.current
+    const images = imageRuns.current
     const outpaints = activeOutpaints.current
     const active = activeLayerRunsRef.current
     return () => {
-      for (const runs of [active, outpaints, videos]) {
+      for (const runs of [active, outpaints, images, videos]) {
         for (const controller of runs.values()) controller.abort()
         runs.clear()
       }
@@ -4233,7 +4514,8 @@ export default function App() {
     if (!nodes.some(node => node.id === nodeId)) throw new Error('分层结果节点已不存在。')
     const canvas = await renderLayerDocument(doc)
     const imageUrl = await cacheCanvasImage(canvas.toDataURL('image/png'))
-    setNodes(current => current.map(node => node.id === nodeId ? { ...node, data: { ...node.data, layerDocument: doc, imageUrl, status: 'done' } } : node))
+    const mediaRevision = id('media')
+    setNodes(current => current.map(node => node.id === nodeId ? { ...node, data: { ...node.data, mediaRevision, layerDocument: doc, imageUrl, status: 'done' } } : node))
     markDirty()
   }
 
@@ -4256,8 +4538,11 @@ export default function App() {
   }
 
   function saveFineLayerDraft(draft?: FineLayerDraft) {
-    const nodeId = layerSplitSession?.nodeId
-    setNodes(current => current.map(node => node.id === nodeId ? { ...node, data: { ...node.data, fineLayerDraft: draft } } : node))
+    if (!layerSplitSession) return
+    const { nodeId, sourceVersion } = layerSplitSession
+    setNodes(current => current.map(node => node.id === nodeId ? {
+      ...node, data: { ...node.data, fineLayerDraft: withFineDraft(node.data.fineLayerDraft, sourceVersion, draft) },
+    } : node))
     markDirty()
   }
 
@@ -4275,7 +4560,12 @@ export default function App() {
         layerDocument: doc, sourceWidth: doc.width, sourceHeight: doc.height, size: `${doc.width}x${doc.height}`,
         sourceName: source.data.sourceName || source.data.title, createdAt: new Date().toLocaleString('zh-CN') },
     }
-    setNodes(current => [...current.map(node => ({ ...node, selected: false, data: node.id === source.id ? { ...node.data, fineLayerDraft: undefined } : node.data })), resultNode])
+    const { sourceVersion } = layerSplitSession
+    setNodes(current => [...current.map(node => ({
+      ...node, selected: false, data: node.id === source.id ? {
+        ...node.data, fineLayerDraft: sourceVersion ? withFineDraft(node.data.fineLayerDraft, sourceVersion) : undefined,
+      } : node.data,
+    })), resultNode])
     setEdges(current => [...current, {
       id: id('edge'), source: source.id, sourceHandle: 'output', target: nodeId, targetHandle: `${imageInputHandlePrefix}1`,
     }])
@@ -4307,7 +4597,8 @@ export default function App() {
   const generateRelitImageFromNode = useCallback(
     async (sourceNodeId: string) => {
       const sourceNode = nodes.find((item) => item.id === sourceNodeId)
-      if (!sourceNode?.data.imageUrl) {
+      const viewed = sourceNode && viewedMediaData(sourceNode)
+      if (!sourceNode || !viewed?.imageUrl) {
         setToast('请先上传或生成图片，再调整灯光并生成。')
         return
       }
@@ -4320,8 +4611,7 @@ export default function App() {
 
       const outputNodeId = id('image')
       const createdAt = new Date().toLocaleString('zh-CN')
-      const versions = versionsByNode.get(sourceNode.id)
-      const outputSize = versions?.items[versions.outputIndex]?.size || sourceNode.data.size || apiConfig.size || defaultApiConfig.size
+      const outputSize = viewed.size || sourceNode.data.size || apiConfig.size || defaultApiConfig.size
       const configForNode = { ...nodeImageConfig(apiConfig, sourceNode.data), size: outputSize }
       const { model: selectedModel, imageSize } = configForNode
       const adjustedPrompt = promptWithLightDirection(relightGenerationPrompt, lightDirection)
@@ -4375,7 +4665,8 @@ export default function App() {
       }, 0)
 
       try {
-        const imageUrl = await requestGeneratedImage(adjustedPrompt, configForNode, [sourceNode.data.imageUrl])
+        const recipe = imageGenerationRecipe(outputNode, configForNode.mode, imageSize, lightDirection, [{ sourceNode }], versionsByNode, true)
+        const imageUrl = await requestGeneratedImage(adjustedPrompt, configForNode, [viewed.imageUrl])
         updateNodeData(outputNodeId, {
           imageUrl,
           status: 'done',
@@ -4387,7 +4678,8 @@ export default function App() {
         setHistory((current) => [
           {
             id: outputNodeId,
-            prompt: adjustedPrompt,
+            prompt: relightGenerationPrompt,
+            recipe,
             model: selectedModel,
             size: outputSize,
             createdAt,
@@ -4416,7 +4708,7 @@ export default function App() {
         setIsGenerating(false)
       }
     },
-    [apiConfig, flowInstance, markDirty, nodes, setEdges, setNodes, updateNodeData, versionsByNode],
+    [apiConfig, flowInstance, markDirty, nodes, setEdges, setNodes, updateNodeData, versionsByNode, viewedMediaData, setToast],
   )
 
   const createInputNodeFromTarget = useCallback(
@@ -4480,11 +4772,12 @@ export default function App() {
           : '已拖出并连接空白参考图节点，请上传图片。',
       )
     },
-    [apiConfig.size, apiConfig.videoModel, edges, markDirty, nodes, setEdges, setNodes],
+    [apiConfig.size, apiConfig.videoModel, edges, markDirty, nodes, setEdges, setNodes, setToast],
   )
 
   const handleConnectStart = useCallback<OnConnectStart>((_, params) => {
     setContextMenu(null)
+    wireCancelled.current = false
     connectingFromNodeIdRef.current = params.handleType === 'source' ? params.nodeId : null
     wireDragStartedAt.current = performance.now()
   }, [])
@@ -4497,20 +4790,34 @@ export default function App() {
       const startedAt = wireDragStartedAt.current
       wireDragStartedAt.current = null
       connectingFromNodeIdRef.current = null
-      if (connectionState.toNode) return
+      // The native pointer-up can still arrive after Escape cancelled a snapped wire.
+      if (wireCancelled.current) { wireCancelled.current = false; return }
+      const toHandle = connectionState.toHandle
+      if (toHandle || connectionState.toNode) {
+        if (fromHandle && toHandle && !connectionState.isValid) {
+          const pair = wirePair(fromHandle, toHandle)
+          const error = pair ? connectionIssue(pair) : null
+          if (error) setToast(error)
+        }
+        return
+      }
 
       const clientPosition = getClientPosition(event)
       if (!clientPosition || !flowInstance) return
       if (!document.elementFromPoint(clientPosition.x, clientPosition.y)?.matches('.react-flow__pane')) return
 
       if (fromHandle?.type === 'target') {
-        const targetNode = nodes.find((node) => node.id === fromNodeId)
+        const targetNode = nodeIndex.byId.get(fromHandle.nodeId)
+        if (!targetNode) return
+        const error = wireInputError(targetNode.data, fromHandle.id, wireIndex.incoming.get(targetNode.id) ?? [])
+          ?? imageLimitIssue(targetNode.data, fromHandle.id)
+        if (error) { setToast(error); return }
         const dropPosition = flowInstance.screenToFlowPosition(clientPosition, { snapToGrid: true, snapGrid: [24, 24] })
-        if (targetNode) createInputNodeFromTarget(targetNode, fromHandle.id ?? null, dropPosition, settleWireDrag(startedAt))
+        createInputNodeFromTarget(targetNode, fromHandle.id ?? null, dropPosition, settleWireDrag(startedAt))
         return
       }
 
-      const sourceNode = nodes.find((node) => node.id === sourceId)
+      const sourceNode = sourceId && nodeIndex.byId.get(sourceId)
       if (!sourceNode || !connectionState.from || sourceNode.data.kind === 'group' || sourceNode.data.kind === 'prompt') return
       if (sourceNode.data.kind === 'outpaint' && !sourceNode.data.imageUrl) {
         setToast('请先完成扩图，再从右侧拖出连线。')
@@ -4520,7 +4827,7 @@ export default function App() {
         sourceId: sourceNode.id, from: connectionState.from, startedAt,
       }))
     },
-    [createInputNodeFromTarget, flowInstance, nodes],
+    [connectionIssue, createInputNodeFromTarget, flowInstance, imageLimitIssue, nodeIndex, wireIndex, setToast],
   )
 
   const closeContextMenu = useCallback(() => {
@@ -4574,33 +4881,48 @@ export default function App() {
     closeContextMenu()
   }, [closeContextMenu])
 
-  const disconnectEdge = useCallback(
-    (edgeId: string) => {
-      setEdges((current) => normalizeImageInputEdges(current.filter((edge) => edge.id !== edgeId), nodes))
-      markDirty()
-      setToast('已取消连接。')
-    },
-    [markDirty, nodes, setEdges],
-  )
-
-  const nodeKindById = new Map(nodes.map((node) => [node.id, node.data.kind]))
-  function ensureGenerationPanelVisible(nodeId: string) {
+  function ensureGenerationPanelVisible(nodeId: string, starterReferenceId?: string) {
     if (!flowInstance) return
     const element = document.querySelector(`.react-flow__node[data-id="${CSS.escape(nodeId)}"]`)
-    const panel = element?.querySelector('.generation-panel')?.getBoundingClientRect()
+    const panel = element?.querySelector<HTMLElement>('.generation-panel')
+    const tools = element?.querySelector<HTMLElement>('.image-context-actions')
     const card = element?.querySelector('.workflow-node')?.getBoundingClientRect()
     const canvas = element?.closest('.react-flow')?.getBoundingClientRect()
-    if (!panel || !card || !canvas) return
-    const left = Math.min(card.left, panel.left) - 16
-    const right = Math.max(card.right, panel.right) + 16
-    const top = card.top - 52
-    const menu = element?.querySelector('.node-model-menu')?.getBoundingClientRect()
-    const bottom = Math.max(panel.bottom, menu?.bottom ?? panel.bottom) + 84
-    if (left >= canvas.left && right <= canvas.right && top >= canvas.top && bottom <= canvas.bottom) return
-    const zoom = flowInstance.getViewport().zoom
-    const position = flowInstance.screenToFlowPosition({ x: left, y: top })
-    const next = getViewportForBounds({ ...position, width: (right - left) / zoom, height: (bottom - top) / zoom }, canvas.width, canvas.height, 0.12, zoom, 0.04)
-    void flowInstance.setViewport(next, { duration: 180 })
+    if (!canvas || !card || (!panel && !tools)) return
+    const menu = panel?.querySelector<HTMLElement>('.node-model-menu')
+    if (panel && menu) {
+      // Keep the dropdown opening downwards without moving or zooming the canvas.
+      panel.style.setProperty('--menu-rise', '0px')
+      const trigger = menu.previousElementSibling?.getBoundingClientRect()
+      if (trigger) panel.style.setProperty('--menu-rise', Math.min(0, canvas.bottom - 84 - trigger.bottom - menu.offsetHeight) + 'px')
+      return
+    }
+    const reference = starterReferenceId && document.querySelector(`.react-flow__node[data-id="${CSS.escape(starterReferenceId)}"] .workflow-node`)?.getBoundingClientRect()
+    const rail = reference && element?.closest('.flow-shell')?.querySelector('.canvas-side-tools')?.getBoundingClientRect()
+    const viewport = flowInstance.getViewport()
+    const panelBox = panel?.getBoundingClientRect()
+    let height = card.height
+    if (panel && panelBox) {
+      // An empty copy has no version toolbar yet. At low zoom its fixed-width editor
+      // can extend under the neighbouring result, so clear that row of controls.
+      const origin = flowInstance.getInternalNode(nodeId)?.internals.positionAbsolute
+      const overhang = (panelBox.width - card.width) / (2 * viewport.zoom)
+      if (origin && overhang > 0) {
+        for (const id of versionsByNode.keys()) {
+          const other = flowInstance.getInternalNode(id)
+          if (!other || other.hidden || id === nodeId) continue
+          const { x, y } = other.internals.positionAbsolute
+          const gap = origin.x - x - (other.measured.width ?? 0)
+          if (gap < 0 || gap > overhang || Math.abs(y - origin.y) > 1) continue
+          const bottom = (other.measured.height ?? 0) * viewport.zoom
+          if (bottom - card.height <= 80 * viewport.zoom) height = Math.max(height, bottom)
+        }
+      }
+      panel.style.marginTop = (height - card.height) / viewport.zoom + 'px'
+    }
+    const next = frameActiveTools(viewport, canvas, { left: card.left, top: card.top, width: card.width, height }, panelBox, tools?.getBoundingClientRect(),
+      reference ? { reference, rail: rail ? rail.right - canvas.left : 0 } : undefined)
+    if (next) void flowInstance.setViewport(next, { duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 180 })
   }
 
   const captureSelectedMedia = useCallback((nodeIds?: string[]) => {
@@ -4639,6 +4961,106 @@ export default function App() {
     setContextMenu(null)
     markDirty()
   }, [flowInstance, markDirty, nodes.length, setNodes])
+
+  function reuseVersion(nodeId: string, index: number) {
+    const source = nodes.find(node => node.id === nodeId)
+    const version = versionsByNode.get(nodeId)?.items[index]
+    if (!source || !version || source.data.status === 'generating') return
+    const { type: kind, recipe } = version
+    const size = version.size || apiConfig.size
+    const prompt = version.prompt || ''
+    const createdAt = new Date().toLocaleString('zh-CN')
+    const target: WorkflowNode = {
+      id: id(kind), type: 'workflow', position: { x: 0, y: 0 }, selected: true,
+      data: { kind, title: kind === 'image' ? 'AI 生成图像' : 'AI 视频生成', prompt, generationPrompt: prompt,
+        model: version.model, size, createdAt, status: 'idle' },
+    }
+    const warnings: string[] = []
+    if (!recipe) warnings.push('旧版本只恢复已记录的参数，请核对模型并手动连接参考素材。')
+    if (kind === 'image') {
+      const preferred = source.data.imageProvider ?? apiConfig.mode
+      const imageProvider = recipe?.provider ?? (version.model === defaultApiConfig.model ? 'mock'
+        : [preferred, ...apiModeOptions.map(item => item.value)].find(mode =>
+            providerImageModels(mode)?.some(item => item.id === version.model)) ?? preferred)
+      const config = nodeImageConfig(apiConfig, { ...target.data, imageProvider, imageSize: recipe?.imageSize })
+      if (config.model !== version.model || config.mode !== imageProvider || (recipe && config.imageSize !== recipe.imageSize)) {
+        warnings.push('原模型或清晰度不可用，请确认生图 API 和模型。')
+      }
+      Object.assign(target.data, {
+        imageProvider, model: config.model, imageSize: config.imageSize, fixedLighting: !!recipe,
+        lightDirection: normalizeLightDirection(recipe?.lightDirection),
+        transparentBackground: !!recipe?.transparentBackground && supportsTransparentPng(config.mode, config.model),
+        followReferenceSize: !!recipe?.followReferenceSize,
+      })
+    } else {
+      const model = findApiMartVideoModel(version.model)
+      const resolution = recipe?.videoResolution ?? version.seedance?.resolution
+      const duration = recipe?.videoDuration ?? version.seedance?.duration ?? version.videoDurationSeconds ?? model.defaultDuration
+      if (model.id !== version.model || (resolution && !model.resolutions.includes(resolution))) {
+        warnings.push('当前视频生成框不支持原模型或清晰度，请重新选择。')
+      }
+      Object.assign(target.data, {
+        model: model.id, videoResolution: resolution && model.resolutions.includes(resolution) ? resolution : model.defaultResolution,
+        videoDuration: Math.max(model.minDuration, Math.min(model.maxDuration, Math.round(duration))),
+        seedanceDraft: recipe?.seedanceDraft ?? version.seedance?.draft,
+      })
+    }
+
+    const stored = recipe && resolveRecipeInputs(recipe, nodes, versionsByNode)
+    if (stored?.missing.length) warnings.push(stored.missing.join('、') + ' 已失效，请按原顺序重新连接全部参考素材。')
+    const copies: WorkflowNode[] = []
+    const refs: CanvasEdge[] = []
+    const remap = new Map<string, string>()
+    const anchor = getAbsoluteNodePosition(source, nodes)
+    // Include the external Image / Video labels in the free space, even on an empty input.
+    const labels = 72
+    const targetSize = getWorkflowNodeSize(target)
+    const right = anchor.x + getWorkflowNodeSize(source).width + 38
+    const free = findFreeWorkflowNodePosition({ x: right, y: anchor.y },
+      { width: targetSize.width + labels, height: targetSize.height }, nodes, 'right')
+    target.position = { x: free.x + labels, y: free.y }
+    for (const input of stored?.inputs ?? []) {
+      const original = input.source
+      let fromId = original.id
+      if (input.snapshot) {
+        // Preserve the upstream output for its existing consumers. Reference only the original version.
+        const item = input.snapshot
+        const videoSize = item.type === 'video' && item.size && item.size !== 'auto' ? parseImageSize(item.size) : undefined
+        const copy: WorkflowNode = {
+          id: id('ref'), type: 'workflow', position: { x: 0, y: 0 },
+          data: { kind: item.type === 'video' ? 'video-reference' : 'reference',
+            title: item.type === 'video' ? '参考视频' : '参考图像', status: 'done', createdAt,
+            sourceName: '版本 ' + input.version + ' · ' + original.data.title, size: item.size,
+            ...(videoSize && { sourceWidth: videoSize.width, sourceHeight: videoSize.height }),
+            ...(item.type === 'video' ? { videoUrl: item.url, videoDurationSeconds: item.videoDurationSeconds } : { imageUrl: item.url }),
+          },
+        }
+        copies.push(copy)
+        fromId = copy.id
+      }
+      remap.set(original.id, fromId)
+      refs.push({ id: id('edge'), source: fromId, sourceHandle: 'output', target: target.id, targetHandle: input.handle })
+    }
+    if (refs.length) target.data.promptMentions = recipe?.promptMentions?.map(({ token, kind, nodeId, label }) => ({
+      token, kind, label, nodeId: remap.get(nodeId) ?? nodeId,
+    }))
+    // Stack snapshots in input order above the source, clear of the floating prompt panel.
+    let bottom = anchor.y - 76
+    for (let i = copies.length - 1; i >= 0; i--) {
+      const copy = copies[i]
+      const bounds = getWorkflowNodeSize(copy)
+      copy.position = findFreeWorkflowNodePosition({
+        x: target.position.x - 150 - bounds.width, y: bottom - bounds.height,
+      }, bounds, nodes, 'above')
+      bottom = copy.position.y - 58
+    }
+    if (warnings.length) target.data.error = warnings.join('')
+    setNodes(current => [...current.map(node => node.selected ? { ...node, selected: false } : node), ...copies, target])
+    if (refs.length) setEdges(current => [...current, ...refs])
+    setSelectedNodeId(target.id)
+    markDirty()
+    setToast('已按版本 ' + (index + 1) + ' 新建生成框，尚未运行。' + warnings.join(''))
+  }
 
   function copyVersionToCanvas(nodeId: string, index: number) {
     const source = nodes.find(node => node.id === nodeId)
@@ -4720,16 +5142,16 @@ export default function App() {
     const resultVersions = versionsByNode.get(node.id)
     const displayed = resultVersions?.items[resultVersions.viewedIndex]
     const displayedUrl = displayed?.url ?? node.data.videoUrl ?? node.data.imageUrl
-    const incomingEdges = edges.filter((edge) => edge.target === node.id)
+    const incomingEdges = wireIndex.incoming.get(node.id) ?? []
     const imageInputEdges = incomingEdges.filter(
       (edge) => isImageInputHandle(edge.targetHandle) || (
         !edge.targetHandle &&
-        nodeKindById.get(edge.source) !== 'prompt' &&
-        nodeKindById.get(edge.source) !== 'video-reference'
+        nodeIndex.byId.get(edge.source)?.data.kind !== 'prompt' &&
+        nodeIndex.byId.get(edge.source)?.data.kind !== 'video-reference'
       ),
     )
     const videoInputEdges = incomingEdges.filter(
-      (edge) => isVideoInputHandle(edge.targetHandle) || (!edge.targetHandle && nodeKindById.get(edge.source) === 'video-reference'),
+      (edge) => isVideoInputHandle(edge.targetHandle) || (!edge.targetHandle && nodeIndex.byId.get(edge.source)?.data.kind === 'video-reference'),
     )
     const connectedImageIndexes = new Set(
       imageInputEdges.map((edge, index) => imageInputHandleIndex(edge.targetHandle) ?? index + 1),
@@ -4752,7 +5174,7 @@ export default function App() {
     )
     const videoInputSlots = referenceInputSlots(connectedVideoIndexes, videoInputHandlePrefix, videoModel?.maxReferenceVideos ?? 0)
     const promptMentionOptions = node.data.kind === 'image' || node.data.kind === 'video'
-      ? promptMentionOptionsForNode(node.id, nodes, edges)
+      ? promptMentionOptionsForNode(node.id, nodes, incomingEdges, nodeIndex.byId)
       : undefined
 
     return {
@@ -4761,9 +5183,19 @@ export default function App() {
         ...node.data,
         apiMode: imageConfig.mode,
         generationPanelOpen: selectedNodeId === node.id,
+        onPriceRequest: selectedNodeId === node.id && !showSettings && imageConfig.mode === 'apimart' &&
+          imageConfig.apiKey.trim() && imageConfig.endpoint.trim() === apiMartApiConfig.endpoint &&
+          (videoModel || imageConfig.model !== 'midjourney-v8.2')
+          ? ((spec, signal) => {
+            if (videoModel) return readQuote(spec, signal, imageConfig.apiKey.trim())
+            const pixels = parseImageSize(spec.size)
+            const size = node.data.followReferenceSize ? referenceRequestSize(imageConfig, pixels.width, pixels.height) : spec.size
+            const ratio = size?.includes(':') ? size : getAspectRatioOption(size).value
+            return readQuote({ ...spec, size: ratio }, signal, imageConfig.apiKey.trim())
+          }) satisfies PriceReader : undefined,
         referenceSizeInputUrl: node.data.followReferenceSize ? referenceSizeInputUrl(node.id, nodes, incomingEdges) : undefined,
         onEnsureGenerationPanelVisible: ensureGenerationPanelVisible,
-        generationModelOptions: node.data.kind === 'video' ? apiMartVideoModels : nodeModels ?? imageGenerationModelOptions,
+        generationModelOptions: node.data.kind === 'video' ? apiMartVideoModels : nodeModels ?? [{ id: imageConfig.model, label: '本地模拟' }],
         imageResolutionOptions: imageModel?.resolutions ?? [],
         model: node.data.upscaleJob ? node.data.model : node.data.kind === 'video'
           ? (node.data.model || apiConfig.videoModel)
@@ -4778,13 +5210,14 @@ export default function App() {
         videoInputConnected: videoInputEdges.length > 0,
         videoInputSlots,
         promptMentionOptions,
-        outputConnected: edges.some((edge) => edge.source === node.id),
-        memberCount: node.data.kind === 'group' ? nodes.filter((item) => item.parentId === node.id).length : undefined,
+        outputConnected: wireIndex.outputs.has(node.id),
+        memberCount: node.data.kind === 'group' ? nodeIndex.childCounts.get(node.id) ?? 0 : undefined,
         onDelete: deleteNode,
         onDownload: downloadNodeMedia,
         resultVersions,
         onViewVersion: viewVersion,
         onCopyVersion: copyVersionToCanvas,
+        onReuseVersion: reuseVersion,
         onDeleteVersion: isExporting || isProjectSaving ? undefined : askDeleteVersion,
         onUseVersion: useVersionAsOutput,
         onResultVideoDuration: rememberResultVideoDuration,
@@ -4793,13 +5226,15 @@ export default function App() {
         onVideoFinal: (id: string, job: SeedanceJob) => setVideoFinal({ id, job }),
         onVideoResume: resumeVideo,
         onVideoDismiss: dismissVideo,
+        onImageResume: resumeImage,
+        onImageDismiss: dismissImage,
         onPreviewResult: setResultPreview,
         onCopyResult: (nodeId: string) => void copyNodeResults([nodeId]),
         resultCopied: mediaClipboard?.items.some(item => item.sourceId === node.id && (item.data.videoUrl || item.data.imageUrl) === displayedUrl),
         onRevealImage: revealNodeImage,
         onReplaceImage: replaceReferenceImage,
         onReplaceVideo: (nodeId: string, file: File) => void replaceReferenceVideo(nodeId, file),
-        onGenerate: (nodeId: string) => void generateFromNode(nodeId),
+        onGenerate: generateFromNode,
         onChangeImageProvider: changeNodeImageProvider,
         onChangeImageModel: nodeModels ? changeNodeImageModel : (_nodeId: string, model: string) => updateApiConfig({ model }),
         onChangeImageSize: nodeModels ? changeNodeImageSize : (_nodeId: string, imageSize: ImageResolutionTier) => updateApiConfig({ imageSize }),
@@ -4816,10 +5251,10 @@ export default function App() {
             setSketchSession({ nodeId, document: source.data.sketch })
           }
         },
-        onOpenElementEdit: (nodeId: string) => void openElementEditFromNode(nodeId),
-        onOpenMultiAngle: (nodeId: string) => void openMultiAngleFromNode(nodeId),
-        onOpenLayerSplit: (nodeId: string) => void openLayerSplitFromNode(nodeId),
-        onOpenUpscale: (nodeId: string) => void openUpscaleFromNode(nodeId),
+        onOpenElementEdit: (nodeId: string) => void openImageTool(nodeId, 'element'),
+        onOpenMultiAngle: (nodeId: string) => void openImageTool(nodeId, 'angle'),
+        onOpenLayerSplit: (nodeId: string) => void openImageTool(nodeId, 'layers'),
+        onOpenUpscale: (nodeId: string) => void openImageTool(nodeId, 'upscale'),
         onOpenReversePrompt: setReversePromptTarget,
         onChangePrompt: changeNodePrompt,
         onLocatePromptMention: locatePromptMention,
@@ -4837,15 +5272,14 @@ export default function App() {
         type: 'disconnectible',
         animated: false, // Older project files enabled React Flow's dashed animation.
         data: { ...edge.data, onDisconnect: disconnectEdge, playOnConnect: !edge.restored, transferStartedAt: edge.transferStartedAt },
-        markerEnd: { type: MarkerType.ArrowClosed },
       })),
     [disconnectEdge, edges],
   )
 
-  async function generateImageInNode(nodeId: string) {
-    const project = generationProjectRef.current
+  async function generateImageInNode(nodeId: string, onMissingPrompt = setToast) {
     const node = nodes.find((item) => item.id === nodeId)
-    if (!node || node.data.kind !== 'image') return
+    if (!node || node.data.kind !== 'image' || node.data.status === 'generating') return
+    if (node.data.imagePending) { setToast(pendingTaskMessage(node.data.imagePending)); return }
 
     const incomingInputs = edges
       .filter((edge) => edge.target === nodeId)
@@ -4875,7 +5309,7 @@ export default function App() {
     const trimmed = generationPromptText(node.data)
 
     if (!trimmed) {
-      setToast('请在图像生成框下方填写提示词。')
+      onMissingPrompt('请填写图像生成提示词。')
       return
     }
 
@@ -4886,7 +5320,7 @@ export default function App() {
       return
     }
     const config = nodeImageConfig(apiConfig, node.data)
-    let outputSize = node.data.size || config.size || defaultApiConfig.size
+    const outputSize = node.data.size || config.size || defaultApiConfig.size
     const { model: selectedModel, imageSize } = config
     const imageModel = providerImageModels(config.mode)?.find(option => option.id === selectedModel)
     if (imageModel && referenceImageUrls.length > imageModel.maxReferenceImages) {
@@ -4909,92 +5343,106 @@ export default function App() {
       setToast(message)
       return
     }
-    const configForNode = { ...config, size: outputSize }
-    const createdAt = new Date().toLocaleString('zh-CN')
+    const orderedPrompt = promptWithReferenceImageOrder(compiledPrompt, referenceImageUrls.length)
+    const connectedLightDirection = incomingInputs
+      .filter(({ edge, sourceNode }) => isImageInputHandle(edge.targetHandle) || (!edge.targetHandle && sourceNode.data.kind !== 'prompt'))
+      .map(({ sourceNode }) => sourceNode.data.lightDirection)
+      .find(direction => normalizeLightDirection(direction).enabled)
+    const ownLightDirection = normalizeLightDirection(node.data.lightDirection)
+    const lighting = ownLightDirection.enabled || node.data.fixedLighting ? ownLightDirection : normalizeLightDirection(connectedLightDirection)
+    const recipe = imageGenerationRecipe(node, config.mode, imageSize, lighting, referenceImageSources, versionsByNode)
+    return executeImageJob(node, config, {
+      model: selectedModel, imageSize, size: outputSize, prompt: trimmed, edit: !!referenceImageUrls.length,
+      createdAt: new Date().toLocaleString('zh-CN'), recipe,
+    }, { prompt: promptWithLightDirection(orderedPrompt, lighting), referenceImageUrls, sizeSource })
+  }
 
+  async function executeImageJob(node: WorkflowNode, config: ApiConfig, job: Omit<PendingImage, 'mode'>,
+    input?: { prompt: string; referenceImageUrls: string[]; sizeSource?: string }) {
+    const nodeId = node.id
+    if (imageRuns.current.has(nodeId)) return
+    if (input ? node.data.imagePending : !job.requestId || node.data.imagePending?.requestId !== job.requestId) return
+    const project = generationProjectRef.current
+    const controller = new AbortController()
+    imageRuns.current.set(nodeId, controller)
+    const current = () => !controller.signal.aborted && project === generationProjectRef.current
+    const { model, imageSize, prompt, createdAt, recipe } = job
+    let outputSize = job.size
+    let pending = node.data.imagePending
+    const configForNode = { ...config, model, imageSize, size: outputSize }
     setIsGenerating(true)
-    updateNodeData(nodeId, {
-      status: 'generating',
-      error: undefined,
-      model: selectedModel,
-      imageSize,
-      size: outputSize,
-    })
-
+    updateNodeData(nodeId, { status: 'generating', error: undefined, ...(input && { model, imageSize, size: outputSize }) })
     try {
-      const reference = sizeSource ? await readReferenceDimensions(sizeSource) : undefined
-      if (project !== generationProjectRef.current) return
+      const reference = input?.sizeSource ? await readReferenceDimensions(input.sizeSource) : job.exact
+      if (!current()) return
       if (reference) {
         outputSize = `${reference.width}x${reference.height}`
-        configForNode.size = referenceRequestSize(configForNode, reference.width, reference.height)
+        if (input) configForNode.size = referenceRequestSize(configForNode, reference.width, reference.height)
       }
-      const orderedPrompt = promptWithReferenceImageOrder(compiledPrompt, referenceImageUrls.length)
-      const connectedLightDirection = incomingInputs
-        .filter(
-          ({ edge, sourceNode }) =>
-            isImageInputHandle(edge.targetHandle) || (!edge.targetHandle && sourceNode.data.kind !== 'prompt'),
-        )
-        .map(({ sourceNode }) => sourceNode.data.lightDirection)
-        .find((direction) => normalizeLightDirection(direction).enabled)
-      const ownLightDirection = normalizeLightDirection(node.data.lightDirection)
-      const lightAdjustedPrompt = promptWithLightDirection(
-        orderedPrompt,
-        ownLightDirection.enabled ? ownLightDirection : connectedLightDirection,
-      )
-      const generatedUrl = await requestGeneratedImage(lightAdjustedPrompt, configForNode, referenceImageUrls, undefined, node.data.transparentBackground)
-      if (project !== generationProjectRef.current) return
+      // Checkpoint only non-secret metadata. Absence of a receipt means the submit outcome is unknown.
+      if (input && config.mode !== 'mock') {
+        pending = { ...job, mode: config.mode, size: outputSize, exact: reference }
+        updateNodeData(nodeId, { imagePending: pending })
+      }
+      const tracking: TaskTracking | undefined = pending && {
+        signal: controller.signal, resume: input ? undefined : pending,
+        accepted(requestId) {
+          if (!current() || !pending) return
+          pending = { ...pending, requestId }
+          updateNodeData(nodeId, { imagePending: pending })
+        },
+      }
+      const generatedUrl = await requestGeneratedImage(input?.prompt ?? '', configForNode, input?.referenceImageUrls ?? [], undefined, node.data.transparentBackground, tracking)
+      if (!current()) return
       const imageUrl = reference ? await fitImageToExactSize(generatedUrl, reference.width, reference.height, 'cover') : generatedUrl
-      if (project !== generationProjectRef.current) return
+      if (!current()) return
       updateNodeData(nodeId, {
-        imageUrl,
-        status: 'done',
-        error: undefined,
-        model: selectedModel,
-        imageSize,
-        size: outputSize,
+        imageUrl, status: 'done', error: undefined, imagePending: undefined, ...(input && { model, imageSize, size: outputSize }),
       })
-      setHistory((current) => [
-        {
-          id: nodeId,
-          prompt: trimmed,
-          model: selectedModel,
-          size: outputSize,
-          createdAt,
-          imageUrl,
-          status: '成功',
-        },
-        ...includeCurrentResults(current, [node]),
+      setHistory(history => [
+        { id: nodeId, prompt, model, size: outputSize, createdAt, imageUrl, status: '成功', recipe },
+        ...includeCurrentResults(history, [node]),
       ])
-      const referenceSummary = referenceImageUrls.length > 1 ? `，已按 Image 1–${referenceImageUrls.length} 顺序读取参考图` : ''
-      setToast(
-        config.mode === 'mock'
-          ? `已在图像框内生成 ${outputSize} 模拟图${referenceSummary}。`
-          : `已在图像框内生成 ${outputSize} 图像${referenceSummary}。`,
-      )
+      const count = input?.referenceImageUrls.length ?? 0
+      const references = count > 1 ? `，已按 Image 1–${count} 顺序读取参考图` : ''
+      setToast(!input ? '已取回原任务的图像。'
+        : `已在图像框内生成 ${outputSize} ${config.mode === 'mock' ? '模拟图' : '图像'}${references}。`)
     } catch (error) {
-      if (project !== generationProjectRef.current) return
+      if (!current()) return
       const message = error instanceof Error ? error.message : '生成失败'
-      updateNodeData(nodeId, { status: 'error', error: message })
-      setHistory((current) => [
-        {
-          id: nodeId,
-          prompt: trimmed,
-          model: selectedModel,
-          size: outputSize,
-          createdAt,
-          status: '失败',
-        },
-        ...current,
-      ])
+      if (pending && taskMayBePending(error, pending)) {
+        const warning = pendingTaskMessage(pending)
+        updateNodeData(nodeId, { status: 'error', error: warning + (message === 'Failed to fetch' ? '' : ' ' + message), imagePending: pending })
+        setToast(warning)
+        return
+      }
+      updateNodeData(nodeId, { status: 'error', error: message, imagePending: undefined })
+      setHistory(history => [{ id: nodeId, prompt, model, size: outputSize, createdAt, status: '失败' }, ...history])
       setToast(message)
     } finally {
-      if (project === generationProjectRef.current) setIsGenerating(false)
+      if (imageRuns.current.get(nodeId) === controller) imageRuns.current.delete(nodeId)
+      if (project === generationProjectRef.current && !imageRuns.current.size) setIsGenerating(false)
     }
+  }
+
+  function resumeImage(nodeId: string) {
+    const node = nodes.find(item => item.id === nodeId)
+    const job = node?.data.imagePending
+    if (!node || !job?.requestId || (job.mode !== 'apimart' && job.mode !== 'fal')) return
+    const config = nodeImageConfig(apiConfig, { kind: 'image', imageProvider: job.mode, model: job.model, imageSize: job.imageSize })
+    return executeImageJob(node, config, job)
+  }
+
+  function dismissImage(nodeId: string) {
+    const node = nodes.find(item => item.id === nodeId)
+    if (!node?.data.imagePending || imageRuns.current.has(nodeId)) return
+    if (!window.confirm('停止跟踪不会取消服务商的任务。再次运行可能重复扣费，确定已核对并解除锁定？')) return
+    updateNodeData(nodeId, { status: node.data.imageUrl ? 'done' : 'idle', imagePending: undefined, error: undefined })
   }
 
   async function executeVideoJob(node: WorkflowNode, initial: SeedanceJob, inputs?: SeedanceInputs) {
     const nodeId = node.id
-    if (videoRuns.current.has(nodeId) || (inputs && node.data.seedancePending)) return
+    if (videoRuns.current.has(nodeId) || node.data.videoPending || (inputs && node.data.seedancePending)) return
     const config = apiMartLayerAccess()
     if (!config.apiKey.trim()) {
       updateNodeData(nodeId, { status: 'error', error: '请在顶部 API 设置中填写 API Mart 密钥。' })
@@ -5026,6 +5474,7 @@ export default function App() {
       })
       setHistory(records => [{
         id: nodeId, status: '成功', mediaType: 'video', videoUrl: url, videoDurationSeconds,
+        recipe: job.recipe,
         prompt: job.prompt, size: job.size, model: 'seedance-2.5', createdAt: new Date().toLocaleString('zh-CN'), seedance: job,
       }, ...includeCurrentResults(records, [node])])
     } catch (error) {
@@ -5043,18 +5492,20 @@ export default function App() {
 
   function resumeVideo(nodeId: string) {
     const node = nodes.find(item => item.id === nodeId)
+    if (node?.data.videoPending?.requestId) return executeMartVideoJob(node, node.data.videoPending)
     if (node?.data.seedancePending) void executeVideoJob(node, node.data.seedancePending)
   }
 
   function dismissVideo(nodeId: string) {
+    if (videoRuns.current.has(nodeId)) return
     if (!window.confirm('停止跟踪后，API Mart 已接收的任务仍可能继续运行和计费。确认停止跟踪？')) return
     const node = nodes.find(item => item.id === nodeId)
-    updateNodeData(nodeId, { status: node?.data.videoUrl ? 'done' : 'idle', seedancePending: undefined, error: undefined })
+    updateNodeData(nodeId, { status: node?.data.videoUrl ? 'done' : 'idle', seedancePending: undefined, videoPending: undefined, error: undefined })
   }
 
   function openVideoEdit(nodeId: string, compare: boolean) {
     const node = nodes.find(item => item.id === nodeId)
-    if (!node || node.data.status === 'generating' || node.data.seedancePending) return
+    if (!node || node.data.status === 'generating' || node.data.seedancePending || node.data.videoPending) return
     const versions = versionsByNode.get(nodeId)
     const version = versions?.items[versions.viewedIndex]
     const job = version ? version.seedance : node.data.seedance
@@ -5133,6 +5584,7 @@ export default function App() {
     void executeVideoJob(node, {
       ...job, taskId: undefined, clientRequestId: assistantId(), createdAt: new Date().toISOString(),
       draftTaskId: job.taskId, draft: false, resolution,
+      recipe: job.recipe && { ...job.recipe, id: assistantId(), videoResolution: resolution, seedanceDraft: false },
     }, { prompt: '' })
   }
 
@@ -5181,12 +5633,12 @@ export default function App() {
       if (node.data.seedancePending) resumeVideo(node.id)
     }
   })
-  useEffect(() => { restoreVideoQueries() }, [])
+  useEffect(() => { if (drafts.ready) restoreVideoQueries() }, [drafts.ready])
 
-  async function generateVideoInNode(nodeId: string) {
-    const project = generationProjectRef.current
+  async function generateVideoInNode(nodeId: string, onMissingPrompt = setToast) {
     const node = nodes.find((item) => item.id === nodeId)
-    if (!node || node.data.kind !== 'video') return
+    if (!node || node.data.kind !== 'video' || node.data.status === 'generating' || node.data.seedancePending) return
+    if (node.data.videoPending) { setToast(pendingTaskMessage(node.data.videoPending)); return }
 
     const incomingSources = edges
       .filter((edge) => edge.target === nodeId)
@@ -5233,7 +5685,7 @@ export default function App() {
     const isHappyWan = videoModel.id === 'happywan-prime'
 
     if (!trimmed && !(isHappyWan && (referenceImageUrls.length || referenceVideoUrls.length))) {
-      updateNodeData(nodeId, { status: 'error', error: isHappyWan ? '请填写提示词，或连接至少一个参考素材。' : '请在视频生成框下方填写提示词。' })
+      onMissingPrompt(isHappyWan ? '请填写提示词，或连接至少一个参考素材。' : '请填写视频生成提示词。')
       return
     }
 
@@ -5303,87 +5755,77 @@ export default function App() {
     const orderedPrompt = isHappyWan ? compiledPrompt : promptWithReferenceVideoOrder(
       promptWithReferenceImageOrder(compiledPrompt, referenceImageUrls.length), referenceVideoUrls.length,
     )
+    const draft = videoModel.id === 'seedance-2.5' && !!node.data.seedanceDraft
+    const recipe = videoGenerationRecipe(node, videoResolution, videoDuration, referenceImageSources, referenceVideoSources, versionsByNode, draft)
     if (videoModel.id === 'seedance-2.5') {
       if (node.data.seedancePending || node.data.seedanceEditNode) return
-      const draft = !!node.data.seedanceDraft
       await executeVideoJob(node, {
-        clientRequestId: assistantId(), createdAt: new Date().toISOString(), draft,
+        clientRequestId: assistantId(), createdAt: new Date().toISOString(), draft, recipe,
         resolution: draft ? '480p' : videoResolution as SeedanceResolution,
         prompt: trimmed, size: outputSize, duration: videoDuration,
       }, { prompt: orderedPrompt, referenceImageUrls, referenceVideoUrls })
       return
     }
-    const configForNode = {
-      ...apiConfig,
-      videoModel: videoModel.id,
-      size: outputSize,
-      videoResolution,
-      videoDuration,
-    }
-    const createdAt = new Date().toLocaleString('zh-CN')
+    return executeMartVideoJob(node, {
+      mode: 'apimart', mediaType: 'video', model: videoModel.id, prompt: trimmed, size: outputSize,
+      createdAt: new Date().toLocaleString('zh-CN'), videoResolution, videoDuration, recipe,
+    }, { prompt: orderedPrompt, referenceImageUrls, referenceVideoUrls })
+  }
 
+  async function executeMartVideoJob(node: WorkflowNode, initial: PendingVideo,
+    input?: { prompt: string; referenceImageUrls: string[]; referenceVideoUrls: string[] }) {
+    const nodeId = node.id
+    if (videoRuns.current.has(nodeId) || node.data.seedancePending || initial.model === 'seedance-2.5') return
+    if (input ? node.data.videoPending : !initial.requestId || node.data.videoPending?.requestId !== initial.requestId) return
+    const project = generationProjectRef.current
+    const { model, videoDuration, videoResolution, size, prompt, createdAt, recipe } = initial
+    const config = { ...apiConfig, ...(!input && apiMartLayerAccess()), mode: 'apimart' as const,
+      videoModel: model, size, videoResolution, videoDuration }
+    const controller = new AbortController()
+    videoRuns.current.set(nodeId, controller)
+    const current = () => !controller.signal.aborted && project === generationProjectRef.current
+    let pending = initial
+    const settings = input ? { model, size, videoResolution, videoDuration } : {}
     setIsGenerating(true)
-    updateNodeData(nodeId, {
-      status: 'generating',
-      error: undefined,
-      model: videoModel.id,
-      size: outputSize,
-      videoResolution,
-      videoDuration,
-    })
-
+    updateNodeData(nodeId, { ...settings, status: 'generating', error: undefined, videoPending: pending })
     try {
-      const videoUrl = await requestGeneratedVideo(orderedPrompt, configForNode, referenceImageUrls, referenceVideoUrls)
-      if (project !== generationProjectRef.current) return
+      const videoUrl = await requestGeneratedVideo(input?.prompt ?? '', config,
+        input?.referenceImageUrls ?? [], input?.referenceVideoUrls ?? [], {
+          signal: controller.signal, resume: input ? undefined : initial,
+          accepted(requestId) {
+            if (!current()) return
+            pending = { ...initial, requestId }
+            updateNodeData(nodeId, { videoPending: pending })
+          },
+        })
+      if (!current()) return
       updateNodeData(nodeId, {
-        videoUrl, seedance: undefined,
-        status: 'done',
-        error: undefined,
-        model: videoModel.id,
-        size: outputSize,
-        videoResolution,
-        videoDuration,
+        ...settings, videoUrl, seedance: undefined, videoPending: undefined, status: 'done', error: undefined,
         videoDurationSeconds: videoDuration,
       })
-      setHistory((current) => [
-        {
-          id: nodeId,
-          prompt: trimmed,
-          model: videoModel.id,
-          size: outputSize,
-          createdAt,
-          mediaType: 'video',
-          videoUrl,
-          videoDurationSeconds: videoDuration,
-          status: '成功',
-        },
-        ...includeCurrentResults(current, [node]),
+      setHistory(history => [
+        { id: nodeId, prompt, model, size, createdAt, mediaType: 'video', videoUrl, recipe,
+          videoDurationSeconds: videoDuration, status: '成功' },
+        ...includeCurrentResults(history, [node]),
       ])
-      const referenceSummary = referenceImageUrls.length
-        ? `，已读取 ${referenceImageUrls.length} 张参考图`
-        : ''
-      const referenceVideoSummary = referenceVideoUrls.length
-        ? `，已读取 ${referenceVideoUrls.length} 个参考视频`
-        : ''
-      setToast(`已使用 ${videoModel.label} 生成 ${videoDuration} 秒·${videoResolution} 视频${referenceSummary}${referenceVideoSummary}。`)
+      const images = input?.referenceImageUrls.length ?? 0
+      const videos = input?.referenceVideoUrls.length ?? 0
+      const refs = (images ? `，已读取 ${images} 张参考图` : '') + (videos ? `，已读取 ${videos} 个参考视频` : '')
+      setToast(input ? `已使用 ${findApiMartVideoModel(model).label} 生成 ${videoDuration} 秒·${videoResolution} 视频${refs}。` : '已取回原任务的视频。')
     } catch (error) {
-      if (project !== generationProjectRef.current) return
+      if (!current()) return
       const message = error instanceof Error ? error.message : '视频生成失败'
-      updateNodeData(nodeId, { status: 'error', error: message })
-      setHistory((current) => [
-        {
-          id: nodeId,
-          prompt: trimmed,
-          model: videoModel.id,
-          size: outputSize,
-          createdAt,
-          mediaType: 'video',
-          status: '失败',
-        },
-        ...current,
-      ])
+      if (taskMayBePending(error, pending)) {
+        const warning = pendingTaskMessage(pending)
+        updateNodeData(nodeId, { status: 'error', error: warning + (message === 'Failed to fetch' ? '' : ' ' + message), videoPending: pending })
+        setToast(warning)
+        return
+      }
+      updateNodeData(nodeId, { status: 'error', error: message, videoPending: undefined })
+      setHistory(history => [{ id: nodeId, prompt, model, size, createdAt, mediaType: 'video', status: '失败' }, ...history])
       setToast(message)
     } finally {
+      if (videoRuns.current.get(nodeId) === controller) videoRuns.current.delete(nodeId)
       if (project === generationProjectRef.current) setIsGenerating(false)
     }
   }
@@ -5421,7 +5863,6 @@ export default function App() {
       let workingImageUrl = sourceImageUrl
       for (let index = 0; index < validOperations.length; index += 1) {
         const operation = validOperations[index]
-        setToast(`正在处理 ${operation.label}（${index + 1}/${validOperations.length}）…`)
         const referenceImageUrl = await imageAsDataUrl(workingImageUrl)
         if (configForNode.mode === 'openai' || (configForNode.mode === 'fal' && configForNode.model === nanoBanana3Model.id)) {
           const edited = await editMaskedElement(referenceImageUrl, await imageAsDataUrl(operation.maskUrl),
@@ -5443,7 +5884,6 @@ export default function App() {
 
       updateNodeData(nodeId, {
         imageUrl: workingImageUrl,
-        sourceImageUrl,
         status: 'done',
         error: undefined,
         prompt: summaryPrompt,
@@ -5504,7 +5944,8 @@ export default function App() {
     const session = elementEditSession
     if (!session) return
     const sourceNode = nodes.find((item) => item.id === session.nodeId)
-    if (!sourceNode?.data.imageUrl) throw new Error('原图已不在画布中，请重新打开元素编辑。')
+    const sourceImageUrl = session.sourceImageUrl || sourceNode?.data.imageUrl
+    if (!sourceNode || !sourceImageUrl) throw new Error('原图已不在画布中，请重新打开元素编辑。')
     const { provider, modelId } = session
     if (!referenceEditModels(provider).some(model => model.id === modelId)) throw new Error('请选择该 API 支持的生图模型。')
     const config = nodeImageConfig(provider === 'mock' ? defaultApiConfig : apiConfig, {
@@ -5534,7 +5975,7 @@ export default function App() {
         title: '元素编辑结果',
         imageProvider: imageProviderForMode(config.mode),
         prompt: result.prompt,
-        sourceImageUrl: sourceNode.data.imageUrl,
+        sourceImageUrl: session.sourceUrl || sourceImageUrl,
         maskUrl: result.maskUrl,
         elementEditOperations: result.operations,
         elementEditRequestSize: requestSize,
@@ -5572,7 +6013,7 @@ export default function App() {
         duration: 180,
       })
     }, 0)
-    void executeElementEditGeneration(resultNode, sourceNode.data.imageUrl, result.operations, { ...config, size: requestSize })
+    void executeElementEditGeneration(resultNode, sourceImageUrl, result.operations, { ...config, size: requestSize })
   }
 
   async function executeMultiAngleGeneration(
@@ -5603,7 +6044,6 @@ export default function App() {
       const imageUrl = await fitImageToExactSize(generatedImageUrl, result.sourceWidth, result.sourceHeight)
       updateNodeData(nodeId, {
         imageUrl,
-        sourceImageUrl,
         status: 'done',
         error: undefined,
         prompt: result.prompt,
@@ -5656,7 +6096,7 @@ export default function App() {
     const session = multiAngleSession
     if (!session) return
     const sourceNode = nodes.find((item) => item.id === session.nodeId)
-    if (!sourceNode?.data.imageUrl) throw new Error('原图已不在画布中，请重新打开多角度编辑器。')
+    if (!sourceNode || !session.sourceImageUrl) throw new Error('原图已不在画布中，请重新打开多角度编辑器。')
 
     const outputSize = `${result.sourceWidth}x${result.sourceHeight}`
     const config = nodeImageConfig(apiConfig, sourceNode.data)
@@ -5682,7 +6122,7 @@ export default function App() {
         imageProvider: imageProviderForMode(config.mode),
         prompt: result.prompt,
         generationPrompt: result.prompt,
-        sourceImageUrl: sourceNode.data.imageUrl,
+        sourceImageUrl: session.sourceUrl || session.sourceImageUrl,
         multiAngleSettings: result,
         sourceWidth: result.sourceWidth,
         sourceHeight: result.sourceHeight,
@@ -5956,15 +6396,15 @@ export default function App() {
     }
   }
 
-  function generateFromNode(nodeId: string) {
+  function generateFromNode(nodeId: string, onMissingPrompt = setToast) {
     const node = nodes.find((item) => item.id === nodeId)
-    if (node?.data.upscaleJob) { void openUpscaleFromNode(nodeId); return }
+    if (node?.data.upscaleJob) { void openImageTool(nodeId, 'upscale'); return }
     if (node?.data.kind === 'image') {
-      void generateImageInNode(node.id)
+      void generateImageInNode(node.id, onMissingPrompt)
       return
     }
     if (node?.data.kind === 'video') {
-      void generateVideoInNode(node.id)
+      void generateVideoInNode(node.id, onMissingPrompt)
       return
     }
     if (node?.data.kind === 'outpaint') {
@@ -5988,7 +6428,6 @@ export default function App() {
     const videoModel = menuSourceIsVideo && !configuredVideoModel.maxReferenceVideos
       ? findApiMartVideoModel(defaultApiConfig.videoModel)
       : configuredVideoModel
-    const label = kind === 'image' ? '图像生成' : '视频生成'
     const node: WorkflowNode = {
       id: id(kind),
       type: 'workflow',
@@ -6018,16 +6457,13 @@ export default function App() {
     setNodes(current => [...current.map(item => item.selected ? { ...item, selected: false } : item), node])
     setSelectedNodeId(node.id)
     markDirty()
-    setToast(videoModel !== configuredVideoModel
-      ? `已连接参考视频，此生成框使用 ${videoModel.label}。`
-      : menuWire ? `已创建并连接${label}框。` : `已在画布中添加${label}框。`)
+    if (videoModel !== configuredVideoModel) setToast(`已连接参考视频，此生成框使用 ${videoModel.label}。`)
   }
 
   function addCanvasStarter(options: {
     outputKind: 'image' | 'video'
     initialPrompt?: string
     lightDirectionEnabled?: boolean
-    toastMessage: string
   }) {
     const canvasCenter = flowInstance?.screenToFlowPosition(
       { x: window.innerWidth / 2, y: window.innerHeight / 2 },
@@ -6040,7 +6476,7 @@ export default function App() {
     const referenceNode: WorkflowNode = {
       id: referenceNodeId,
       type: 'workflow',
-      position: { x: canvasCenter.x - 560, y: canvasCenter.y - 340 },
+      position: { x: canvasCenter.x - 560, y: canvasCenter.y - 278 },
       data: {
         kind: 'reference',
         title: '参考图像',
@@ -6093,28 +6529,25 @@ export default function App() {
     setSelectedNodeId(outputNodeId)
     setShowPromptLibrary(false)
     markDirty()
-    setToast(options.toastMessage)
     window.setTimeout(() => {
       void flowInstance?.fitView({
         nodes: workflowNodes.map((node) => ({ id: node.id })),
         padding: 0.18,
         maxZoom: 0.92,
-        duration: 240,
-      })
+        duration: 0,
+      })?.then(() => window.requestAnimationFrame(() => ensureGenerationPanelVisible(outputNodeId, referenceNodeId)))
     }, 0)
   }
 
   function addReferenceImageStarter() {
     addCanvasStarter({
       outputKind: 'image',
-      toastMessage: '已创建参考图生成工作流，请上传参考图并填写提示词。',
     })
   }
 
   function addVideoStarter() {
     addCanvasStarter({
       outputKind: 'video',
-      toastMessage: '已创建视频生成工作流，请上传参考图并填写提示词。',
     })
   }
 
@@ -6123,7 +6556,6 @@ export default function App() {
       outputKind: 'image',
       initialPrompt: productRetouchPrompt,
       lightDirectionEnabled: true,
-      toastMessage: '已创建产品图精修工作流，请上传待精修的产品图。',
     })
   }
 
@@ -6178,6 +6610,7 @@ export default function App() {
 
   async function saveProject() {
     if (isProjectSaving || isExporting) return
+    const savingEdit = editNumber.current
 
     const pickerWindow = window as ProjectFilePickerWindow
     const replacingOpenedPackage = Boolean(openedProjectHandleRef.current)
@@ -6203,7 +6636,6 @@ export default function App() {
     let sessionClosed = false
     setIsProjectSaving(true)
     try {
-      setToast(targetHandle ? '正在保存项目包...' : '正在整理项目，请选择保存文件夹...')
       sessionId = await startProjectPackage()
       const project = await buildPackageProject(sessionId, projectName, nodes, edges, history, assistantProjectId)
       const packageName = projectPackageFileName(projectName)
@@ -6226,7 +6658,7 @@ export default function App() {
         await writeProjectPackage(targetHandle, await response.blob())
         openedProjectHandleRef.current = targetHandle
         setOpenedProjectFileName(targetHandle.name)
-        setDirty(false)
+        if (savingEdit === editNumber.current) setDirty(false)
         setToast(replacingOpenedPackage ? `已保存并替换 ${targetHandle.name}` : `项目已保存到 ${targetHandle.name}`)
         return
       }
@@ -6234,18 +6666,17 @@ export default function App() {
       if (response.headers.get('content-type')?.includes('application/zip')) {
         if (!response.ok) throw new Error('项目包下载失败')
         downloadBlob(await response.blob(), packageName)
-        setDirty(false)
+        if (savingEdit === editNumber.current) setDirty(false)
         setToast('项目包已下载；当前浏览器不支持直接覆盖原文件。')
         return
       }
 
       const payload = await readPackageResponse(response)
       if (payload?.cancelled) return
-      setDirty(false)
+      if (savingEdit === editNumber.current) setDirty(false)
       setToast('项目包已保存到选择的文件夹。')
     } catch (error) {
       const message = error instanceof Error ? error.message : '保存失败'
-      setToast(message)
       window.alert(`保存失败：${message}`)
     } finally {
       if (sessionId && !sessionClosed) void cancelProjectPackage(sessionId)
@@ -6259,7 +6690,6 @@ export default function App() {
     let sessionClosed = false
     setIsExporting(true)
     try {
-      setToast('正在整理项目图片...')
       sessionId = await startProjectPackage()
       const project = await buildPackageProject(sessionId, projectName, nodes, edges, history, assistantProjectId)
       const packageName = projectPackageFileName(projectName)
@@ -6285,7 +6715,6 @@ export default function App() {
       setToast('项目包已保存，图片存放在包内的 images 文件夹。')
     } catch (error) {
       const message = error instanceof Error ? error.message : '导出失败'
-      setToast(message)
       window.alert(`导出失败：${message}`)
     } finally {
       if (sessionId && !sessionClosed) void cancelProjectPackage(sessionId)
@@ -6293,17 +6722,22 @@ export default function App() {
     }
   }
 
-  async function applyImportedProject(projectValue: Partial<ProjectFile>) {
-    const project = normalizeImportedProject(projectValue)
-    if (project.model3DScenes && Object.keys(project.model3DScenes).length) {
-      await saveModel3DScenes(project.model3DScenes)
-    }
+  function loadProject(project: ProjectFile, draft?: CanvasDraft) {
+    undoLog.reset()
+    setSteps({ undo: false, redo: false })
+    openedProjectHandleRef.current = null
+    setOpenedProjectFileName('')
+    const viewport = draftViewport(draft?.viewport)
+    setRestoredViewport(viewport)
+    setFitViewOnInit(!viewport)
     setProjectName(project.projectName)
     setAssistantProjectId(project.assistantProjectId ?? assistantId())
     setShowAssistant(false)
     closeContextMenu()
     pendingInputAnchors.current.clear()
     generationProjectRef.current++
+    for (const controller of imageRuns.current.values()) controller.abort()
+    imageRuns.current.clear()
     for (const controller of videoRuns.current.values()) controller.abort()
     videoRuns.current.clear()
     setVideoEditSession(null)
@@ -6311,6 +6745,9 @@ export default function App() {
     setIsGenerating(false)
     for (const controller of activeUpscaleRunsRef.current.values()) controller.abort()
     activeUpscaleRunsRef.current.clear()
+    for (const controller of activeLayerRunsRef.current.values()) controller.abort()
+    activeLayerRunsRef.current.clear()
+    setLayerJobProgress({})
     setReversePromptTarget(null)
     setResultPreview(null)
     setVersionDeletion(null)
@@ -6325,7 +6762,32 @@ export default function App() {
     setEdges(project.edges.map(edge => ({ ...edge, restored: true })))
     setHistory(project.history)
     setSelectedNodeId(null)
-    setDirty(false)
+    setDirty(draft?.unsavedPackage ?? false)
+    if (!viewport && project.nodes.length && flowInstance) {
+      requestAnimationFrame(() => void flowInstance.fitView({ padding: .2, maxZoom: .92 }))
+    }
+    if (!project.nodes.length && !viewport) void flowInstance?.setViewport({ x: 0, y: 0, zoom: 1 })
+  }
+
+  async function switchProject(project: ProjectFile, existing?: NonNullable<Awaited<ReturnType<typeof claimDraft>>>, draft?: CanvasDraft) {
+    if (nodes.some(n => n.data.status === 'generating') || isGenerating) throw new Error('仍有任务正在生成，请等任务结束再切换画布。')
+    const edit = editNumber.current
+    if (!await drafts.flush() && dirty) throw new Error('本机草稿保存失败，请先保存 ZIP 项目包。')
+    const lease = existing ?? await claimDraft(assistantId())
+    if (!lease) throw new Error('无法创建本机草稿，请稍后重试。')
+    try {
+      if (project.model3DScenes && Object.keys(project.model3DScenes).length) await saveModel3DScenes(project.model3DScenes)
+      if (edit !== editNumber.current) throw new Error('画布刚刚发生变化，请重新打开。')
+      loadProject(project, draft)
+      drafts.activate(lease, draft)
+    } catch (error) {
+      if (!existing) lease.release()
+      throw error
+    }
+  }
+
+  async function applyImportedProject(projectValue: Partial<ProjectFile>) {
+    await switchProject(isolateSceneIds(normalizeImportedProject(projectValue), assistantId))
     setToast('项目已导入，图片将从项目缓存按需加载。')
   }
 
@@ -6334,7 +6796,10 @@ export default function App() {
       await applyImportedProject(JSON.parse(text) as Partial<ProjectFile>)
       return true
     } catch (error) {
-      setToast(error instanceof Error && error.message === 'INVALID_PROJECT' ? '导入失败：请选择 AI 画布项目文件。' : '导入失败：文件不是有效项目。')
+      setToast(error instanceof SyntaxError ? '无法读取项目，请检查 JSON 文件是否完整。'
+        : error instanceof Error && error.message === 'INVALID_PROJECT'
+        ? '无法导入，请选择画布导出的 ZIP 项目包或旧版 JSON 项目。'
+        : error instanceof Error ? error.message : '无法读取项目。')
       return false
     }
   }
@@ -6360,6 +6825,11 @@ export default function App() {
   }
 
   async function chooseProjectToImport() {
+    if (isGenerating || nodes.some(n => n.data.status === 'generating')) {
+      setToast('仍有任务正在生成，请等任务结束再导入。')
+      return
+    }
+    if (dirty && !window.confirm('当前画布有尚未保存到 ZIP 的更改。导入后将切换画布，当前内容会保留在本机草稿中。继续导入吗？')) return
     const pickerWindow = window as ProjectFilePickerWindow
     if (!pickerWindow.showOpenFilePicker) {
       importInputRef.current?.click()
@@ -6575,6 +7045,7 @@ export default function App() {
     reversePromptTarget,
     nodes.length,
     setNodes,
+    setToast,
     pasteNodeResults,
     showModelStudio,
     sketchSession,
@@ -6613,6 +7084,7 @@ export default function App() {
     const sourceData: WorkflowNodeData = {
       ...source?.data, kind: 'reference', title: '分层手绘参考图', sourceName: '分层手绘参考图.png',
       status: 'done', model: '手绘画板', size, sketch, imageUrl, createdAt,
+      mediaRevision: source?.data.imageUrl === imageUrl ? source.data.mediaRevision : id('media'),
       reversePrompt: source?.data.imageUrl === imageUrl ? source.data.reversePrompt : undefined,
     }
     const reference: WorkflowNode = source ? { ...source, selected: !generate, data: sourceData } : { id: sourceId, type: 'workflow', position, selected: !generate, data: sourceData }
@@ -6655,9 +7127,10 @@ export default function App() {
     setIsGenerating(true)
     void (async () => {
       try {
+        const recipe = imageGenerationRecipe(extras[0], config.mode, sketch.imageSize, undefined, [{ sourceNode: reference }], versionsByNode)
         const generatedImage = await requestGeneratedImage(generationPrompt, config, [imageUrl])
         updateNodeData(outputId, { imageUrl: generatedImage, status: 'done', error: undefined })
-        setHistory(current => [{ id: outputId, prompt: generationPrompt, model: sketch.model, size, createdAt, imageUrl: generatedImage, status: '成功' }, ...current])
+        setHistory(current => [{ id: outputId, prompt: generationPrompt, model: sketch.model, size, createdAt, recipe, imageUrl: generatedImage, status: '成功' }, ...current])
       } catch (reason) {
         const message = reason instanceof Error ? reason.message : '手绘图像生成失败'
         updateNodeData(outputId, { status: 'error', error: message })
@@ -6695,9 +7168,11 @@ export default function App() {
     sceneId: string
     scene: SavedModel3DScene
   }) {
-    await saveModel3DScene(result.sceneId, result.scene)
     const editedNodeId = model3DEditSession.nodeId
+    const sceneId = editedNodeId ? assistantId() : result.sceneId
+    await saveModel3DScene(sceneId, result.scene)
     if (editedNodeId) {
+      if (model3DEditSession.sceneId) deferredScenes.current.add(model3DEditSession.sceneId)
       setNodes((current) => current.map((item) => (
         item.id === editedNodeId
           ? {
@@ -6706,8 +7181,9 @@ export default function App() {
               data: {
                 ...item.data,
                 imageUrl: result.dataUrl,
+                mediaRevision: sceneId,
                 reversePrompt: item.data.imageUrl === result.dataUrl ? item.data.reversePrompt : undefined,
-                model3DSceneId: result.sceneId,
+                model3DSceneId: sceneId,
                 size: `${result.width}x${result.height}`,
                 sourceName: result.fileName,
                 status: 'done',
@@ -6775,6 +7251,7 @@ export default function App() {
       const remainingSceneIds = new Set(nodes.filter(node => node.id !== nodeId).flatMap(node => [node.data.model3DSceneId, ...sketchSceneIds(node.data.sketch)]))
       updateNodeData(nodeId, {
         imageUrl: String(reader.result),
+        mediaRevision: previous?.data.imageUrl === reader.result ? previous?.data.mediaRevision : id('media'),
         reversePrompt: previous?.data.imageUrl === reader.result ? previous?.data.reversePrompt : undefined,
         generationPrompt: previous?.data.imageUrl === reader.result ? previous?.data.generationPrompt : undefined,
         model3DSceneId: undefined,
@@ -6785,7 +7262,7 @@ export default function App() {
         createdAt: new Date().toLocaleString('zh-CN'),
       })
       for (const sceneId of previousSceneIds) {
-        if (sceneId && !remainingSceneIds.has(sceneId)) void deleteModel3DScene(sceneId)
+        if (sceneId && !remainingSceneIds.has(sceneId)) deferredScenes.current.add(sceneId)
       }
       setToast(`已替换参考图：${file.name}`)
     }
@@ -6802,6 +7279,7 @@ export default function App() {
       updateNodeData(nodeId, {
         videoUrl,
         videoDurationSeconds: metadata.duration,
+        mediaRevision: id('media'),
         sourceWidth: metadata.width,
         sourceHeight: metadata.height,
         sourceName: file.name,
@@ -6845,12 +7323,28 @@ export default function App() {
   }
 
   const selectedCanvasNodes = nodes.filter((node) => node.selected)
+  function focusNodesOnCanvas(nodeId?: string) {
+    if (!flowInstance) return
+    const ids = nodeId ? [nodeId] : selectedCanvasNodes.map(node => node.id)
+    if (!ids.length) return
+    if (nodeId) {
+      setSelectedNodeId(nodeId)
+      setNodes(current => current.map(n => n.selected === (n.id === nodeId) ? n : { ...n, selected: n.id === nodeId }))
+      setEdges(current => current.map(e => e.selected ? { ...e, selected: false } : e))
+    }
+    const family = collectNodeFamilyIds(ids, nodes)
+    void flowInstance.fitView({ nodes: Array.from(family, id => ({ id })), padding: .2, maxZoom: 1.1,
+      duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 200,
+    }).then(() => { if (ids.length === 1) ensureGenerationPanelVisible(ids[0]) })
+  }
   const canGroupSelection =
     selectedCanvasNodes.length >= 2 &&
     selectedCanvasNodes.every((node) => !node.parentId && node.data.kind !== 'group')
   const lightDirectionNode = lightDirectionNodeId
     ? nodes.find((node) => node.id === lightDirectionNodeId) ?? null
     : null
+  const lightSource = lightDirectionNode && viewedMediaData(lightDirectionNode)
+  const lightVersions = lightDirectionNode && versionsByNode.get(lightDirectionNode.id)
   const elementEditNode = elementEditSession
     ? nodes.find((node) => node.id === elementEditSession.nodeId) ?? null
     : null
@@ -6883,6 +7377,8 @@ export default function App() {
       if (source.data.status === 'generating') throw new Error('当前节点正在生成，请稍后应用。')
       const { prompt, bindings } = bind(promptMentionOptionsForNode(source.id, nodes, edges))
       const previous = { prompt: source.data.prompt, generationPrompt: source.data.generationPrompt, promptMentions: source.data.promptMentions }
+      const versions = versionsByNode.get(source.id)
+      if (versions) viewVersion(source.id, versions.outputIndex, false)
       changeNodePrompt(source.id, prompt, bindings)
       return { message: '已更新提示词，尚未运行。', undo: () => {
         const live = flowInstance?.getNode(source.id)
@@ -6970,7 +7466,7 @@ export default function App() {
   }
 
   return (
-    <main className="canvas-app">
+    <main className="canvas-app" inert={!drafts.ready}>
       <header className="app-header">
         <div className="brand-zone">
           <div className="brand-mark">
@@ -6988,11 +7484,15 @@ export default function App() {
         </div>
 
         <div className="header-actions">
+          <button type="button" className="layout-action" title="撤销画布操作 (Ctrl+Z)" aria-label="撤销画布操作"
+            disabled={!steps.undo} onClick={() => changeLayout('undo')}><Undo2 size={16}/></button>
+          <button type="button" className="layout-action" title="重做画布操作 (Ctrl+Shift+Z)" aria-label="重做画布操作"
+            disabled={!steps.redo} onClick={() => changeLayout('redo')}><Redo2 size={16}/></button>
           <button type="button" onClick={exportProject} title="导出 ZIP 项目包" disabled={isExporting || isProjectSaving}>
             {isExporting ? <Loader2 className="export-spinner" size={15} /> : <Download size={15} />}
             {isExporting ? '导出中' : '导出'}
           </button>
-          <button type="button" onClick={() => void chooseProjectToImport()} title="导入 ZIP 项目包或旧版 JSON">
+          <button type="button" disabled={isProjectSaving || isExporting} onClick={() => void chooseProjectToImport()} title="导入 ZIP 项目包或旧版 JSON">
             <Upload size={15} />
             导入
           </button>
@@ -7017,7 +7517,8 @@ export default function App() {
           >
             <span className="api-status-dot" />
             <KeyRound size={15} />
-            {apiConfig.mode === 'mock' ? '本地模拟' : generationApiReady ? 'API 已配置' : '填写 API Key'}
+            {apiConfig.mode === 'mock' ? '本地模拟' : apiConfig.mode === 'openai' && openAINotice ? openAINotice
+              : generationApiReady ? 'API 已配置' : '填写 API Key'}
           </button>
           <input
             ref={importInputRef}
@@ -7036,11 +7537,15 @@ export default function App() {
           />
         </div>
 
-        <div className="save-state">{dirty ? '未保存' : '已保存'}</div>
+        <CanvasDrafts state={drafts.state} dirty={dirty} activeId={drafts.activeId} flush={drafts.flush}
+          disabled={isProjectSaving || isExporting}
+          onOpen={(lease, draft) => switchProject(normalizeImportedProject(draft), lease, draft)}
+          onNew={() => switchProject({ version: 3, projectName: '未命名项目', nodes: [], edges: [], history: [] })} />
       </header>
 
       <section className="workspace">
         <div className="flow-shell" onContextMenu={handlePaneContextMenu}>
+          <WireScope nodes={nodes} edges={edges} primary={selectedNodeId} onPick={pickWire}>
           <ReactFlow
             nodes={nodesWithActions}
             edges={renderedEdges}
@@ -7053,6 +7558,12 @@ export default function App() {
             onConnect={handleConnect}
             onConnectStart={handleConnectStart}
             onConnectEnd={handleConnectEnd}
+            connectionDragThreshold={4}
+            isValidConnection={connection => !connectionIssue(connection)}
+            onClickConnectEnd={event => {
+              const handle = event.target instanceof Element ? event.target.closest<HTMLElement>('.node-handle') : null
+              if (handle?.dataset.wireReason) setToast(handle.dataset.wireReason)
+            }}
             onInit={setFlowInstance}
             onNodeDragStart={handleAltMediaDragStart}
             onNodeDragStop={handleAltMediaDragStop}
@@ -7064,13 +7575,14 @@ export default function App() {
                 )
               }
             }}
-            onEdgeClick={(event, edge) => {
+            onEdgeClick={event => {
               event.stopPropagation()
-              disconnectEdge(edge.id)
+              setSelectedNodeId(null)
             }}
             onPaneClick={handlePaneClick}
             onPaneContextMenu={handlePaneContextMenu}
             onMoveStart={closeContextMenu}
+            onMoveEnd={drafts.moveEnd}
             fitView={fitViewOnInit}
             fitViewOptions={{ padding: 0.2, maxZoom: 0.92 }}
             proOptions={{ hideAttribution: true }}
@@ -7079,16 +7591,21 @@ export default function App() {
             panOnDrag={[1]}
             deleteKeyCode={null}
             elevateNodesOnSelect={false}
+            elevateEdgesOnSelect={false}
             minZoom={0.12}
             maxZoom={2.4}
           >
+            <WireDropHints check={connectionIssue} onCancelDrag={cancelWireDrag} />
             <Background color="rgba(255, 255, 255, 0.24)" gap={26} size={1.35} />
-            <Controls showInteractive={false} />
+            <Controls showInteractive={false}>
+              <CanvasNavigator nodes={nodesWithActions} displayModel={apiModelDisplayName} blocked={historyBlocked || !drafts.ready}
+                onLocate={focusNodesOnCanvas} onFocusSelection={() => focusNodesOnCanvas()} />
+            </Controls>
             {contextMenu && menuWire && menuSource && (
               <ViewportPortal>
                 <svg className="react-flow__connectionline react-flow__connection" width={1} height={1} aria-hidden="true">
                   <WirePreview
-                    source={{ ...menuWire.from, side: Position.Right, node: flowInstance?.getInternalNode(menuSource.id) }}
+                    source={{ ...menuWire.from, side: Position.Right }}
                     target={{ ...contextMenu.flowPosition, side: Position.Left }}
                     startedAt={menuWire.startedAt ?? undefined}
                   />
@@ -7096,6 +7613,7 @@ export default function App() {
               </ViewportPortal>
             )}
           </ReactFlow>
+          </WireScope>
           {selectedCanvasNodes.length > 0 && !groupDialog && (
             <div className="selection-toolbar" role="toolbar" aria-label="已选节点操作">
               <div className="selection-toolbar-summary">
@@ -7108,6 +7626,8 @@ export default function App() {
                     : '拖动任一节点可同步移动'}
                 </span>
               </div>
+              <button type="button" className="focus-selection" title="聚焦所选节点或分组 (Shift+F)" aria-label="聚焦所选"
+                onClick={() => focusNodesOnCanvas()}><Focus size={15}/></button>
               <button
                 type="button"
                 onClick={() => void copyNodeResults()}
@@ -7136,6 +7656,7 @@ export default function App() {
               </button>
             </div>
           )}
+          <CanvasToast ref={toastRef} />
           {nodes.length === 0 && (
             <div className="canvas-quick-start" role="group" aria-label="快速启动">
               {pendingOutpaints > 0 && <button className="canvas-quick-start-button" type="button" onClick={() => void restoreOutpaints()}>
@@ -7288,13 +7809,15 @@ export default function App() {
         {assistantData && <Suspense fallback={null}>
           <CanvasAssistant key={assistantProjectId} canvas={assistantData} project={assistantProjectId}
             provider={assistantProvider} ready={assistantProvider === 'openai' ? openAIReady : Boolean(assistantMartKey)}
+            openAINotice={openAINotice}
             martKey={assistantProvider === 'apimart' ? assistantMartKey : ''} skills={assistantSkills}
             onSettings={() => openApiSettings('assistant')} onClose={() => setShowAssistant(false)} onUse={useAssistantPrompt} />
         </Suspense>}
       </section>
 
       {resultPreview && (
-        <ResultMediaPreview media={resultPreview} versions={previewVersions} onViewVersion={viewAdjacentResult} onDismiss={() => setResultPreview(null)} />
+        <ResultMediaPreview media={resultPreview} versions={previewVersions} modelLabel={versionModelLabel}
+          onViewVersion={viewAdjacentResult} onDismiss={() => setResultPreview(null)} />
       )}
 
       {versionDeletion && <DeleteVersionDialog number={versionDeletion.index + 1} message={versionDeletion.message}
@@ -7329,7 +7852,7 @@ export default function App() {
           >
             <div className="modal-head">
               <div>
-                <h2>调整灯光</h2>
+                <h2>调整灯光{lightVersions && ` · 版本 ${lightVersions.viewedIndex + 1}`}</h2>
                 <p>拖动灯光图标设置产品高光方向，下一次生成时自动应用。</p>
               </div>
               <button type="button" onClick={() => setLightDirectionNodeId(null)} title="关闭" aria-label="关闭灯光调整">
@@ -7354,12 +7877,12 @@ export default function App() {
                 className="primary"
                 type="button"
                 disabled={
-                  !lightDirectionNode.data.imageUrl ||
+                  !lightSource?.imageUrl ||
                   !normalizeLightDirection(lightDirectionNode.data.lightDirection).enabled ||
                   lightDirectionNode.data.status === 'generating'
                 }
                 title={
-                  !lightDirectionNode.data.imageUrl
+                  !lightSource?.imageUrl
                     ? '请先上传或生成图片'
                     : !normalizeLightDirection(lightDirectionNode.data.lightDirection).enabled
                       ? '请先开启灯光或拖动灯光图标'
@@ -7430,6 +7953,7 @@ export default function App() {
         <Suspense fallback={<div className="modal-backdrop" role="status">正在加载元素编辑器…</div>}>
           <ElementEditStudio
             sourceImageUrl={elementEditSession.sourceImageUrl}
+            sourceVersion={elementEditSession.sourceVersion}
             sourceName={elementEditNode.data.sourceName || elementEditNode.data.title}
             providerSelect={{
               value: elementEditSession.provider,
@@ -7452,6 +7976,7 @@ export default function App() {
         <Suspense fallback={<div className="modal-backdrop" role="status">正在加载多角度编辑器…</div>}>
           <MultiAngleStudio
             sourceImageUrl={multiAngleSession.sourceImageUrl}
+            sourceVersion={multiAngleSession.sourceVersion}
             sourceName={multiAngleNode.data.sourceName || multiAngleNode.data.title}
             models={providerImageModels(multiAngleConfig.mode) ?? imageGenerationModelOptions}
             initialModelId={multiAngleConfig.model}
@@ -7464,6 +7989,7 @@ export default function App() {
 
       {upscaleSession && upscaleNode && <UpscaleStudioBoundary key={upscaleSession.nodeId} onClose={() => setUpscaleSession(null)}>
         <UpscaleStudio sourceImageUrl={upscaleSession.sourceImageUrl} sourceName={upscaleNode.data.sourceName || upscaleNode.data.title}
+          sourceVersion={upscaleSession.sourceVersion}
           job={upscaleNode.data.upscaleJob} resultImageUrl={upscaleNode.data.upscaleJob ? upscaleNode.data.imageUrl : undefined}
           running={Boolean(upscaleProgress[upscaleNode.id])} progress={upscaleProgress[upscaleNode.id]} error={upscaleNode.data.upscaleJob ? upscaleNode.data.error : undefined}
           onRun={submitUpscale} onResume={() => { if (upscaleNode.data.upscaleJob) void finishUpscale(upscaleNode.id, upscaleNode.data.upscaleJob) }} onClose={() => setUpscaleSession(null)} onOpenApiSettings={() => openApiSettings('fal')} />
@@ -7473,6 +7999,7 @@ export default function App() {
           <LayerSplitStudio
             key={layerSplitSession.nodeId}
             sourceImageUrl={layerSplitSession.sourceImageUrl}
+            sourceVersion={layerSplitSession.sourceVersion}
             sourceName={layerSplitNode.data.sourceName || layerSplitNode.data.title}
             document={layerSplitNode.data.layerDocument}
             job={layerSplitNode.data.layerSplitJob}
@@ -7480,7 +8007,7 @@ export default function App() {
             progress={layerJobProgress[layerSplitNode.id]}
             error={layerSplitNode.data.error}
             fill={layerFillOptions(layerSplitNode)}
-            fineDraft={layerSplitNode.data.fineLayerDraft}
+            fineDraft={fineDraftForVersion(layerSplitNode.data.fineLayerDraft, layerSplitSession.sourceVersion)}
             onFineDraft={saveFineLayerDraft}
             onCreateFine={createFineLayerResult}
             onRun={submitLayerSplit}
@@ -7525,7 +8052,7 @@ export default function App() {
       {showSettings && (
         <ApiSettingsDialog tab={settingsTab} onTabChange={setSettingsTab} onClose={() => setShowSettings(false)}>
           {settingsTab === 'assistant' ? <AssistantSettings provider={assistantProvider} onProviderChange={changeAssistantProvider}
-            openAIReady={openAIReady} martReady={Boolean(assistantMartKey)} onConfigure={provider => openApiSettings('generation', provider)}
+            openAIReady={openAIReady} openAINotice={openAINotice} martReady={Boolean(assistantMartKey)} onConfigure={provider => openApiSettings('generation', provider)}
             onClose={() => setShowSettings(false)} /> : settingsTab === 'fal' ? <FalSettings onSaved={() => setShowSettings(false)} /> : martKeyDraft !== null ? (
             <form onSubmit={event => {
               event.preventDefault()
@@ -7540,7 +8067,7 @@ export default function App() {
               <div className="modal-foot"><p>密钥保存在当前浏览器，供 API Mart 节点和编辑工具共用。</p><button type="submit">保存并返回</button></div>
             </form>
           ) : openAIKeyOnly || apiConfig.mode === 'openai' ? (
-            <OpenAISettings configured={openAIReady} onClose={() => setShowSettings(false)}>
+            <OpenAISettings session={openAISession} onClose={() => setShowSettings(false)}>
               {!openAIKeyOnly && generationFields}
             </OpenAISettings>
           ) : <>

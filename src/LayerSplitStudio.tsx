@@ -17,6 +17,7 @@ import './LayerSplitStudio.css'
 
 type Props = {
   sourceImageUrl: string
+  sourceVersion?: number
   sourceName: string
   document?: LayerDocument
   job?: LayerSplitJob
@@ -208,7 +209,7 @@ export default function LayerSplitStudio(props: Props) {
           }
         }}>
         <header className="layer-split-head">
-          <div><Layers size={20} /><div><h2 id="layer-split-title">图层拆分</h2><p>将一张画面，变成可独立编辑的透明图层</p></div></div>
+          <div><Layers size={20} /><div><h2 id="layer-split-title">图层拆分{props.sourceVersion && ` · 版本 ${props.sourceVersion}`}</h2><p>将一张画面，变成可独立编辑的透明图层</p></div></div>
           <button type="button" aria-label="关闭图层拆分" onClick={() => void close()} disabled={Boolean(action) || fineLocked}><X size={20} /></button>
         </header>
         <nav className="layer-split-mode" aria-label="分层方式">

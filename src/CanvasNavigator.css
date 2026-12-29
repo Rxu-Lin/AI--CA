@@ -1,0 +1,48 @@
+.canvas-app .react-flow__controls .canvas-search-trigger svg {
+  fill: none;
+  max-width: 16px;
+  max-height: 16px;
+}
+
+.node-finder {
+  width: min(570px, calc(100vw - 32px));
+  padding: 0;
+  border: 1.2px solid #ffffff38;
+  border-radius: 18px;
+  color: #eee;
+  background: linear-gradient(140deg, #292929, #191919 75%);
+  box-shadow: inset 0 1px 10px #ffffff08, 0 24px 80px #0009;
+  margin: clamp(16px, 14vh, 150px) auto auto;
+}
+.node-finder::backdrop { background: #0008; backdrop-filter: blur(3px); }
+.node-finder-body { display: flex; flex-direction: column; max-height: 75dvh; }
+.node-finder-field, .node-finder footer, .node-finder footer span {
+  display: flex; align-items: center; gap: 6px;
+}
+.node-finder-field { padding: 12px 14px 12px 18px; border-bottom: 1px solid #ffffff18; color: #bbb; }
+.node-finder-field input {
+  padding: 0 6px; min-width: 0; font: inherit; font-size: 15px; background: transparent;
+  border: none; color: white; flex: 1; outline: none;
+}
+.node-finder-field input::placeholder { color: #aaa; }
+.node-finder button { color: #ccc; font: inherit; background: transparent; border: none; cursor: pointer; }
+.node-finder-field button { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; }
+.node-finder-field button:hover { background: #ffffff12; }
+.node-finder-list { overflow-y: auto; overscroll-behavior: contain; padding: 6px; scrollbar-width: thin; }
+.node-finder-list button {
+  display: grid; grid-template-columns: 20px minmax(0,1fr) auto; gap: 10px; align-items: center;
+  text-align: left; width: 100%; padding: 11px 12px; border-radius: 10px;
+}
+.node-finder-list button:hover { background: #ffffff09; }
+.node-finder-list button[aria-selected=true] { background: #ffffff12; box-shadow: inset 0 0 0 1px #ffffff25; color: #fff; }
+.node-finder-list strong, .node-finder-list small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.node-finder-list strong { font-weight: 550; font-size: 14px; }
+.node-finder-list small { color: #b2b2b2; font-size: 12px; }
+.node-finder-list span small { margin-top: 4px; }
+.node-finder-list button > small { max-width: min(180px, 28vw); }
+.node-finder p { margin: 22px 0 36px; color: #c2c2c2; text-align: center; font-size: 14px; }
+.node-finder footer { border-top: 1px solid #ffffff16; color: #aaa; font-size: 12px; padding: 12px 18px; gap: 16px; }
+.node-finder footer span:first-child { margin-right: auto; }
+@media (max-width: 460px) {
+  .node-finder footer span:not(:first-child) { display: none; }
+}

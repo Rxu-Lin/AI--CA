@@ -7,6 +7,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import ts from 'typescript'
+import { imageGenerationRecipe } from '../src/generationRecipe.ts'
 
 const require = createRequire(import.meta.url)
 const root = new URL('../', import.meta.url)
@@ -95,7 +96,11 @@ test('project export includes nested layer images, 3D sources and editable scene
     readModel3DScenes: async ids => { assert.deepEqual(plain(ids), ['scene-a']); return { 'scene-a': scene } },
   })
   const inputNode = { id: 'ref', type: 'workflow', position: { x: 1, y: 2 }, selected: true, data: { kind: 'reference', imageUrl: '/composite.png', sketch: doc, onEditSketch() {} } }
-  const result = await context.buildPackageProject('qa', 'sketch-test', [inputNode], [], [])
+  const result = await context.buildPackageProject('qa', 'sketch-test', [inputNode], [], [
+    { id: 'deleted', prompt: 'do not export', videoUrl: '/removed.mp4' },
+    { id: 'ref', prompt: 'keep', imageUrl: '/composite.png' },
+  ])
+  assert.deepEqual(plain(result.history.map(item => item.prompt)), ['keep'])
   assert.equal(result.nodes[0].data.imageUrl, 'images/1.png')
   assert.equal(result.nodes[0].data.sketch.layers[1].imageUrl, 'images/2.png')
   assert.equal(result.nodes[0].data.sketch.prompt, '保持构图')
@@ -118,6 +123,7 @@ function generationHarness({ source, failure = false, cacheFailure = false } = {
   let sequence = 0
   const requests = []
   const context = functionsFrom('src/App.tsx', ['saveSketchToCanvas', 'mediaCardWidth', 'imageProviderForMode'], {
+    imageGenerationRecipe, versionsByNode: new Map(),
     nodes: source ? [source] : [], sketchSession: { nodeId: source?.id || null },
     apiConfig: { mode: 'mock', apiKey: '', model: 'mock', imageSize: '1K' },
     cacheCanvasImage: async image => { if (cacheFailure) throw Error('cache unavailable'); return image.startsWith('data:') ? '/cache/image.png' : image },
